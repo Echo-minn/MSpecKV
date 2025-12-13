@@ -17,6 +17,35 @@ from utils.decoding import Autoregressive, TriForce
 from utils.misc import print_config
 from utils.graph_infer import GraphInferenceEngine
 
+# test/on_chip.py (Add this code right after imports)
+import os
+import torch
+import torch.distributed as dist
+
+# --- Distributed Initialization for torchrun ---
+# LOCAL_RANK will be 0 for GPU 3 and 1 for GPU 4
+local_rank = int(os.environ.get("LOCAL_RANK", 0))
+
+# Only proceed with DDP setup if torchrun environment variables are present
+if dist.is_available() and 'WORLD_SIZE' in os.environ:
+    
+    # 1. Set the device for this specific process (0 or 1)
+    # This correctly maps to the first (3) or second (4) visible device.
+    torch.cuda.set_device(local_rank)
+    
+    # 2. Initialize the distributed process group
+    dist.init_process_group(backend='nccl')
+    
+    # Optional: Print confirmation
+    if local_rank == 0:
+        print(f"DDP Initialized. Rank: {dist.get_rank()}, Local Rank: {local_rank}, World Size: {dist.get_world_size()}")
+    
+else:
+    # Fallback for single-GPU or non-DDP run
+    torch.cuda.set_device(local_rank) # Still set device 0 if it's a single run
+    print("Running in non-distributed mode or DDP not available.")
+# ----------------------------------------------------
+
 import argparse
 def parse_arguments():
     parser = argparse.ArgumentParser(description='args for main.py')
@@ -45,12 +74,12 @@ if __name__ == "__main__":
 
     ######## model initialization ########
     if args.target == 'llama-7B-128K':
-        target = LlamaForCausalLM.from_pretrained("NousResearch/Yarn-Llama-2-7b-128k", torch_dtype=torch.float16, device_map="cuda:0")
+        target = LlamaForCausalLM.from_pretrained("NousResearch/Yarn-Llama-2-7b-128k", torch_dtype=torch.float16, device_map="auto")
     else:
         raise NotImplementedError
     target = target.eval()
 
-    draft = LlamaForCausalLM_68M.from_pretrained("JackFram/llama-68m", torch_dtype=torch.float16, device_map="cuda:0")
+    draft = LlamaForCausalLM_68M.from_pretrained("JackFram/llama-68m", torch_dtype=torch.float16, device_map="auto")
     draft = draft.eval()
 
     tokenizer = AutoTokenizer.from_pretrained("NousResearch/Yarn-Llama-2-7b-128k", use_fast=True, legacy=False)

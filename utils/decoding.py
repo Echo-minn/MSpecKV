@@ -288,6 +288,129 @@ def Baseline_Dist(tokenizer, graph_engine, input_ids, max_len=256, top_k=-1, top
 
 
 @torch.inference_mode()
+def VanillaSpecDec_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-1, top_p=0.9, temperature=0.6, verbose=False, local_rank=0):
+    """
+    Vanilla Speculative Decoding without retrieval cache.
+    Uses draft model for speculation but no retrieval cache for target model.
+    """
+    bsz, prefill_len = input_ids.size()
+    llm.reset()
+    
+    # Regular prefill without retrieval cache
+    llm.prefill(input_ids=input_ids[:,:-1])
+    logits = llm.inference(input_ids=input_ids[:,-1:])
+    next_token = sample_dist(norm_logits(logits[:,-1,:], temperature=temperature, top_k=top_k, top_p=top_p))
+    
+    if next_token.shape == torch.Size([1]):
+        next_token = next_token.unsqueeze(0)
+    
+    _ = llm.draft_run(input_ids=input_ids)
+
+    resample_count = 0
+    accepted_count = 0
+    target_sample_count = 0
+    draft_count = 0
+    
+    n = 0
+    torch.cuda.synchronize()
+    time1 = time.time()
+    
+    while n < max_len:
+        if next_token.shape == torch.Size([1]):
+            next_token = next_token.unsqueeze(0)
+        
+        pred_token_idx = next_token
+        
+        # Draft speculation loop
+        return_generated_ids = []
+        return_speculation_probs = []
+        return_generated_ids.append(next_token.item())
+        
+        verify_tokens = torch.full((1, gamma + 1), 100, device=llm.device)
+        verify_tokens[:, 0] = next_token
+        
+        draft_n = 0
+        while draft_n < gamma:
+            speculation_prob = llm.draft_run(input_ids=verify_tokens[:,:draft_n+1], gamma_offset=draft_n)
+            pred_token_idx = sample_dist(speculation_prob)
+            draft_count += 1
+            return_speculation_probs.append(speculation_prob)
+            return_generated_ids.append(pred_token_idx.item())
+            verify_tokens[:, draft_n+1] = pred_token_idx
+            draft_n += 1
+        
+        generated_ids = return_generated_ids[1:]
+        speculation_probs = return_speculation_probs
+        gamma2 = len(generated_ids)
+        
+        # Target verification
+        verify_tokens = torch.cat([next_token, torch.LongTensor([generated_ids]).to(llm.device)], dim=1)
+        logits = llm.inference(input_ids=verify_tokens)
+        
+        count = 0
+        verify_probs = []
+        probs = norm_logits(logits[0], temperature=temperature, top_k=top_k, top_p=top_p)
+        for i in range(gamma2 + 1):
+            verify_probs.append(probs[i])
+        
+        pass_tokens = torch.full((1, gamma2 + 2), 100, device=llm.device)
+        pass_tokens[:, 0] = next_token
+        
+        for i, speculation_prob, verify_prob in zip(generated_ids, speculation_probs, verify_probs):
+            r = torch.rand(1, device=llm.device)
+            torch.distributed.broadcast(r, src=0)
+            dist.barrier()
+            
+            if r <= torch.min(torch.tensor([1], device=r.device), (verify_prob[i] / speculation_prob[i])):
+                count += 1
+                accepted_count += 1
+                n += 1
+                pred_token_idx = torch.tensor([[i]]).to(llm.device)
+                pass_tokens[:, count] = pred_token_idx
+                
+                if tokenizer.eos_token_id == i:
+                    draft_count -= gamma2 - count
+                    break
+            else:
+                resample_count += 1
+                n += 1
+                pred_token_idx = sample_dist(max_fn(verify_prob - speculation_prob))
+                pass_tokens[:, count+1] = pred_token_idx
+                break
+            
+            if tokenizer.eos_token_id == pred_token_idx:
+                break
+        
+        if tokenizer.eos_token_id == pred_token_idx:
+            break
+        
+        # Update target cache
+        llm.kv_cache.seq_len -= (len(generated_ids) - count)
+        
+        if count == len(generated_ids):
+            target_sample_count += 1
+            n += 1
+            pred_token_idx = sample_dist(verify_probs[-1])
+            pass_tokens[:, count+1] = pred_token_idx
+            count += 1
+        
+        # Update draft cache
+        llm.draft_run(input_ids=pass_tokens, gamma_offset=gamma2 + 1)
+        current_seq_len = llm.draft_cache.start_size + llm.draft_cache.recent_size + count
+        llm.draft_cache.evict_for_spec(current_seq_len)
+        
+        next_token = pred_token_idx
+    
+    torch.cuda.synchronize()
+    time2 = time.time()
+    
+    acceptance_rate = accepted_count / draft_count if draft_count > 0 else 0
+    avg_tokens = accepted_count / draft_count * gamma if draft_count > 0 else 0
+    
+    return avg_tokens, (time2 - time1)
+
+
+@torch.inference_mode()
 def TriForce_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-1, top_p=0.9, temperature=0.6, verbose=False, file_path=None, dataset=None, spec_args=None):
 
     ##### PREFILL #####
