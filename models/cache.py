@@ -266,7 +266,17 @@ class StreamingLLMEvictionCache(Cache):
 
 ############## Dist Cache ###############
 class DistributedSimpleCache(Cache):
-    def __init__(self, config, max_budget=1024, device=None, on_chip_layers=0, ssl=0):
+    def __init__(
+        self,
+        config,
+        max_budget=1024,
+        device=None,
+        on_chip_layers=0,
+        ssl=0,
+        kv_cache_quant: bool = False,
+        kv_cache_quant_bits: int = 8,
+        kv_fp16_tail: int = 0,
+    ):
         self.config = config
         self.world_size = self.config.world_size
         self.local_rank = self.config.local_rank
@@ -283,27 +293,54 @@ class DistributedSimpleCache(Cache):
         self.seq_len = 0
         dtype=torch.float16
         self.on_chip_layers = on_chip_layers
+        self.kv_quant_enabled = bool(kv_cache_quant)
+        self.kv_quant_bits = int(kv_cache_quant_bits)
+        self.kv_fp16_tail = int(kv_fp16_tail)
+        if self.kv_quant_bits != 8:
+            raise ValueError("Only int8 KV cache quantization is supported (kv_cache_quant_bits=8).")
+        self._qmax = 127
+        self._eps = 1e-6
+        self._k_block = 128
 
         self.key_cache = torch.zeros([self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device=device)
         self.value_cache = torch.zeros([self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device=device)
 
-        self.cpu_key_cache=torch.zeros([self.layers-self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device='cpu', pin_memory=True)
-        self.cpu_value_cache=torch.zeros([self.layers-self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device='cpu', pin_memory=True)
+        cpu_layers = self.layers - self.on_chip_layers
+        if not self.kv_quant_enabled:
+            self.cpu_key_cache=torch.zeros([cpu_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device='cpu', pin_memory=True)
+            self.cpu_value_cache=torch.zeros([cpu_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device='cpu', pin_memory=True)
+        else:
+            self.cpu_key_cache = None
+            self.cpu_value_cache = None
+            self.cpu_key_q = torch.zeros([cpu_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=torch.int8, device='cpu', pin_memory=True)
+            self.cpu_value_q = torch.zeros([cpu_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=torch.int8, device='cpu', pin_memory=True)
+            num_blocks = (self.max_budget + self._k_block - 1) // self._k_block
+            self.cpu_k_scale_blocks = torch.zeros([cpu_layers, num_blocks, self.num_heads, self.head_dim], dtype=torch.float16, device='cpu', pin_memory=True)
+            self.cpu_v_scale = torch.zeros([cpu_layers, 1, self.max_budget, self.num_heads, 1], dtype=torch.float16, device='cpu', pin_memory=True)
 
     def print_status(self):
         print("Cached Size:", self.seq_len, "| Max Budget:", self.max_budget)
 
     def reset(self):
         self.seq_len = 0
-        self.cpu_key_cache.zero_()
-        self.cpu_value_cache.zero_()
+        if self.cpu_key_cache is not None:
+            self.cpu_key_cache.zero_()
+        if self.cpu_value_cache is not None:
+            self.cpu_value_cache.zero_()
         self.key_cache.zero_()
         self.value_cache.zero_()
+        if self.kv_quant_enabled:
+            self.cpu_key_q.zero_()
+            self.cpu_value_q.zero_()
+            self.cpu_k_scale_blocks.zero_()
+            self.cpu_v_scale.zero_()
 
     def normal_(self, seq_len=1024*127):
         self.seq_len = seq_len
-        self.cpu_key_cache.normal_()
-        self.cpu_value_cache.normal_()
+        if self.cpu_key_cache is not None:
+            self.cpu_key_cache.normal_()
+        if self.cpu_value_cache is not None:
+            self.cpu_value_cache.normal_()
         self.key_cache.normal_()
         self.value_cache.normal_()
 
@@ -331,20 +368,111 @@ class DistributedSimpleCache(Cache):
         return key, value
 
     def gather_kv_incremental(self, indices: list[int], offset:int):
+        if self.kv_quant_enabled:
+            raise NotImplementedError("gather_kv_incremental is not supported with kv_cache_quant enabled.")
         indices = [i + offset for i in indices]
 
         self.key_cache[:,:, offset:offset + len(indices)].copy_(self.key_cache[:,:, indices].clone(), non_blocking=True)
         self.value_cache[:,:, offset:offset + len(indices)].copy_(self.value_cache[:,:, indices].clone(), non_blocking=True)
 
-        self.cpu_key_cache[:, :, offset:offset + len(indices)].copy_(self.cpu_key_cache[:, :, indices].clone(), non_blocking=True)
-        self.cpu_value_cache[:, :, offset:offset + len(indices)].copy_(self.cpu_value_cache[:, :, indices].clone(), non_blocking=True)
+        if self.cpu_key_cache is not None:
+            self.cpu_key_cache[:, :, offset:offset + len(indices)].copy_(self.cpu_key_cache[:, :, indices].clone(), non_blocking=True)
+        if self.cpu_value_cache is not None:
+            self.cpu_value_cache[:, :, offset:offset + len(indices)].copy_(self.cpu_value_cache[:, :, indices].clone(), non_blocking=True)
+        if self.kv_quant_enabled:
+            self.cpu_key_q[:, :, offset:offset + len(indices)].copy_(self.cpu_key_q[:, :, indices].clone(), non_blocking=True)
+            self.cpu_value_q[:, :, offset:offset + len(indices)].copy_(self.cpu_value_q[:, :, indices].clone(), non_blocking=True)
+            self.cpu_v_scale[:, :, offset:offset + len(indices)].copy_(self.cpu_v_scale[:, :, indices].clone(), non_blocking=True)
 
         self.seq_len = offset + len(indices)
         self.ssl_cur = 0
 
+    def get_cpu_kv_fp16(self, layer_idx: int, start: int, end: int, device=None):
+        layer_off = layer_idx - self.on_chip_layers
+        if device is None:
+            device = self.device
+        if not self.kv_quant_enabled:
+            if self.cpu_key_cache is None or self.cpu_value_cache is None:
+                raise RuntimeError("cpu_key_cache/cpu_value_cache are not allocated (kv_quant_enabled=True).")
+            k = self.cpu_key_cache[layer_off][:, start:end].to(device, non_blocking=True)
+            v = self.cpu_value_cache[layer_off][:, start:end].to(device, non_blocking=True)
+            return k, v
+
+        qk = self.cpu_key_q[layer_off][:, start:end].to(device, non_blocking=True)
+        qv = self.cpu_value_q[layer_off][:, start:end].to(device, non_blocking=True)
+        v_scale = self.cpu_v_scale[layer_off][:, start:end].to(device, non_blocking=True)  # (1,T,H,1)
+        k = torch.empty_like(qk, dtype=torch.float16, device=device)
+        b0 = start // self._k_block
+        b1 = (end + self._k_block - 1) // self._k_block
+        scales = self.cpu_k_scale_blocks[layer_off, b0:b1].to(device, non_blocking=True)  # (B,H,D)
+        for bi in range(b0, b1):
+            s = max(start, bi * self._k_block) - start
+            e = min(end, (bi + 1) * self._k_block) - start
+            k[:, s:e].copy_(qk[:, s:e].to(torch.float16) * scales[bi - b0].unsqueeze(0).unsqueeze(0))
+        v = qv.to(torch.float16) * v_scale
+        return k, v
+
+    def get_cpu_kv_fp16_all(self, start: int, end: int, device=None):
+        if device is None:
+            device = self.device
+        if not self.kv_quant_enabled:
+            if self.cpu_key_cache is None or self.cpu_value_cache is None:
+                raise RuntimeError("cpu_key_cache/cpu_value_cache are not allocated (kv_quant_enabled=True).")
+            k = self.cpu_key_cache[:, :, start:end].to(device, non_blocking=True)
+            v = self.cpu_value_cache[:, :, start:end].to(device, non_blocking=True)
+            return k, v
+
+        qk = self.cpu_key_q[:, :, start:end].to(device, non_blocking=True)
+        qv = self.cpu_value_q[:, :, start:end].to(device, non_blocking=True)
+        v_scale = self.cpu_v_scale[:, :, start:end].to(device, non_blocking=True)  # (L,1,T,H,1)
+        k = torch.empty_like(qk, dtype=torch.float16, device=device)
+        b0 = start // self._k_block
+        b1 = (end + self._k_block - 1) // self._k_block
+        scales = self.cpu_k_scale_blocks[:, b0:b1].to(device, non_blocking=True)  # (L,B,H,D)
+        for bi in range(b0, b1):
+            s = max(start, bi * self._k_block) - start
+            e = min(end, (bi + 1) * self._k_block) - start
+            k[:, :, s:e].copy_(qk[:, :, s:e].to(torch.float16) * scales[:, bi - b0].unsqueeze(1).unsqueeze(1))
+        v = qv.to(torch.float16) * v_scale
+        return k, v
+
     def copy_back_from_buffer(self, kv_buffer, layer_idx:int):
-        self.cpu_key_cache[layer_idx-self.on_chip_layers][:,self.seq_len: kv_buffer.seq_len].copy_(kv_buffer.key_cache[:, self.seq_len: kv_buffer.seq_len], non_blocking=True)
-        self.cpu_value_cache[layer_idx-self.on_chip_layers][:,self.seq_len: kv_buffer.seq_len].copy_(kv_buffer.value_cache[:, self.seq_len: kv_buffer.seq_len], non_blocking=True)
+        layer_off = layer_idx - self.on_chip_layers
+        start = self.seq_len
+        end = kv_buffer.seq_len
+        if end <= start:
+            return
+
+        if not self.kv_quant_enabled:
+            self.cpu_key_cache[layer_off][:, start:end].copy_(kv_buffer.key_cache[:, start:end], non_blocking=True)
+            self.cpu_value_cache[layer_off][:, start:end].copy_(kv_buffer.value_cache[:, start:end], non_blocking=True)
+        else:
+            k = kv_buffer.key_cache[:, start:end]
+            v = kv_buffer.value_cache[:, start:end]
+
+            k_q = torch.empty_like(k, dtype=torch.int8, device=k.device)
+            b0 = start // self._k_block
+            b1 = (end + self._k_block - 1) // self._k_block
+            for bi in range(b0, b1):
+                s = max(start, bi * self._k_block) - start
+                e = min(end, (bi + 1) * self._k_block) - start
+                scale_cpu = self.cpu_k_scale_blocks[layer_off, bi]  # (H,D)
+                if torch.all(scale_cpu == 0):
+                    k_max = k[:, s:e].abs().amax(dim=1).squeeze(0)
+                    scale = (k_max / self._qmax).clamp_min(self._eps)
+                    self.cpu_k_scale_blocks[layer_off, bi].copy_(scale.to('cpu', dtype=torch.float16))
+                    scale_gpu = scale
+                else:
+                    scale_gpu = scale_cpu.to(k.device, non_blocking=True).to(k.dtype)
+                k_q[:, s:e].copy_(torch.clamp(torch.round(k[:, s:e] / scale_gpu.unsqueeze(0).unsqueeze(0)), -self._qmax, self._qmax).to(torch.int8))
+
+            v_max = v.abs().amax(dim=-1, keepdim=True)
+            v_scale = (v_max / self._qmax).clamp_min(self._eps)
+            v_q = torch.clamp(torch.round(v / v_scale), -self._qmax, self._qmax).to(torch.int8)
+
+            self.cpu_key_q[layer_off][:, start:end].copy_(k_q, non_blocking=True)
+            self.cpu_value_q[layer_off][:, start:end].copy_(v_q, non_blocking=True)
+            self.cpu_v_scale[layer_off][:, start:end].copy_(v_scale.to(dtype=torch.float16), non_blocking=True)
 
         if layer_idx == self.layers - 1:
             self.seq_len = kv_buffer.seq_len
@@ -368,12 +496,43 @@ class DistributedKVCacheBuffer:
         self.key_cache = torch.zeros(1, self.max_budget, self.num_heads, self.head_dim, device=self.device,dtype=self.dtype)
         self.value_cache = torch.zeros(1, self.max_budget, self.num_heads, self.head_dim, device=self.device,dtype=self.dtype)
         self.seq_len = 0
+        self.layer_idx = None
 
     def copy_kv(self, kv_cache, layer_idx):
         on_chip_layers = kv_cache.on_chip_layers
-        self.key_cache[:,:kv_cache.seq_len].copy_(kv_cache.cpu_key_cache[layer_idx-on_chip_layers][:,:kv_cache.seq_len], non_blocking=True)
-        self.value_cache[:,:kv_cache.seq_len].copy_(kv_cache.cpu_value_cache[layer_idx-on_chip_layers][:,:kv_cache.seq_len], non_blocking=True)
-        self.seq_len = kv_cache.seq_len
+        if self.layer_idx is None or self.layer_idx != layer_idx:
+            self.layer_idx = layer_idx
+            self.seq_len = 0
+
+        new_len = kv_cache.seq_len
+        if new_len <= self.seq_len:
+            self.seq_len = new_len
+            return
+
+        start = self.seq_len
+        end = new_len
+        if not getattr(kv_cache, "kv_quant_enabled", False):
+            self.key_cache[:, start:end].copy_(kv_cache.cpu_key_cache[layer_idx-on_chip_layers][:, start:end], non_blocking=True)
+            self.value_cache[:, start:end].copy_(kv_cache.cpu_value_cache[layer_idx-on_chip_layers][:, start:end], non_blocking=True)
+        else:
+            layer_off = layer_idx - on_chip_layers
+            qk = kv_cache.cpu_key_q[layer_off][:, start:end].to(self.device, non_blocking=True)
+            qv = kv_cache.cpu_value_q[layer_off][:, start:end].to(self.device, non_blocking=True)
+
+            b0 = start // kv_cache._k_block
+            b1 = (end + kv_cache._k_block - 1) // kv_cache._k_block
+            scales = kv_cache.cpu_k_scale_blocks[layer_off, b0:b1].to(self.device, non_blocking=True).to(self.dtype)  # (B,H,D)
+            for bi in range(b0, b1):
+                s = max(start, bi * kv_cache._k_block)
+                e = min(end, (bi + 1) * kv_cache._k_block)
+                ss = s - start
+                ee = e - start
+                self.key_cache[:, s:e].copy_(qk[:, ss:ee].to(self.dtype) * scales[bi - b0].unsqueeze(0).unsqueeze(0))
+
+            v_scale = kv_cache.cpu_v_scale[layer_off][:, start:end].to(self.device, non_blocking=True).to(self.dtype)  # (1,T,H,1)
+            self.value_cache[:, start:end].copy_(qv.to(self.dtype) * v_scale)
+
+        self.seq_len = new_len
 
     def update(self, key_states :torch.Tensor, value_states :torch.Tensor, layer_idx :int):
         input_length = key_states.shape[1]
@@ -506,6 +665,7 @@ class DistributedRetrievalCache:
         assert max_budget % self.chunk_size == 0, f"max_budget should be multiple of chunk_size, got {max_budget} % {self.chunk_size}"
         self.real_budget = max_budget + gamma + 1
         self.init_graph = False
+        self.graph_postfill_len = 0
         self.device=device
         dtype=torch.float16
         self.key_cache=torch.zeros([self.layers, 1, self.real_budget, self.num_heads, self.head_dim], dtype=dtype).to(device)
@@ -554,6 +714,7 @@ class DistributedRetrievalCache:
 
         if layer_idx == self.layers-1:
             self.init_graph = True
+            self.graph_postfill_len = 0
 
 
     def update(self, key_states :torch.Tensor, value_states :torch.Tensor, layer_idx :int):
@@ -564,20 +725,48 @@ class DistributedRetrievalCache:
         return self.key_cache[layer_idx][:,:self.real_budget], self.value_cache[layer_idx][:,:self.real_budget]
 
     def update_graph_cache(self, kv_cache=None):
-
-        # on-chip layers
         on_chip_layers = kv_cache.on_chip_layers
-        self.value_cache[:on_chip_layers,:,self.max_budget-(kv_cache.seq_len-self.prefill):self.max_budget].copy_(kv_cache.value_cache[:,:,self.prefill:kv_cache.seq_len], non_blocking=True)
-        self.key_cache[:on_chip_layers,:,self.max_budget-(kv_cache.seq_len-self.prefill):self.max_budget].copy_(kv_cache.key_cache[:,:,self.prefill:kv_cache.seq_len], non_blocking=True)
+        new_post = max(0, kv_cache.seq_len - self.prefill)
+        if new_post == self.graph_postfill_len:
+            return
+        if new_post > self.max_budget:
+            new_post = self.max_budget
 
-        # cpu layers
-        self.value_cache[on_chip_layers:,:,self.max_budget-(kv_cache.seq_len-self.prefill):self.max_budget].copy_(kv_cache.cpu_value_cache[:,:,self.prefill:kv_cache.seq_len], non_blocking=True)
-        self.key_cache[on_chip_layers:,:,self.max_budget-(kv_cache.seq_len-self.prefill):self.max_budget].copy_(kv_cache.cpu_key_cache[:,:,self.prefill:kv_cache.seq_len], non_blocking=True)
+        old_post = self.graph_postfill_len
+        old_start = self.max_budget - old_post
+        new_start = self.max_budget - new_post
+
+        if old_post > 0 and new_post > 0:
+            moved = min(old_post, new_post)
+            tmp_k = self.key_cache[:, :, old_start:self.max_budget].clone()
+            tmp_v = self.value_cache[:, :, old_start:self.max_budget].clone()
+            self.key_cache[:, :, new_start:new_start + moved].copy_(tmp_k[:, :, :moved])
+            self.value_cache[:, :, new_start:new_start + moved].copy_(tmp_v[:, :, :moved])
+
+        if new_post > old_post:
+            delta = new_post - old_post
+            src_s = self.prefill + old_post
+            src_e = self.prefill + new_post
+            dst_s = self.max_budget - delta
+            dst_e = self.max_budget
+
+            # on-chip layers
+            self.key_cache[:on_chip_layers, :, dst_s:dst_e].copy_(kv_cache.key_cache[:, :, src_s:src_e], non_blocking=True)
+            self.value_cache[:on_chip_layers, :, dst_s:dst_e].copy_(kv_cache.value_cache[:, :, src_s:src_e], non_blocking=True)
+
+            # cpu layers
+            if on_chip_layers < self.layers:
+                k_cpu, v_cpu = kv_cache.get_cpu_kv_fp16_all(src_s, src_e, device=self.device)
+                self.key_cache[on_chip_layers:, :, dst_s:dst_e].copy_(k_cpu, non_blocking=True)
+                self.value_cache[on_chip_layers:, :, dst_s:dst_e].copy_(v_cpu, non_blocking=True)
+
+        self.graph_postfill_len = new_post
 
     def reset(self):
         self.key_cache.zero_()
         self.value_cache.zero_()
         self.init_graph = False
+        self.graph_postfill_len = 0
 
     def normal_(self):
         self.key_cache.normal_()

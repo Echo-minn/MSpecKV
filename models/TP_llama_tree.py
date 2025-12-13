@@ -40,6 +40,9 @@ class DistributedLlama:
         gamma = 6,
         temperature = 0.6,
         top_p = 0.9,
+        kv_cache_quant: bool = False,
+        kv_cache_quant_bits: int = 8,
+        kv_fp16_tail: int = 0,
         tree_size=128,
         ssl=0,
         flash_attn=True) -> None:
@@ -65,7 +68,16 @@ class DistributedLlama:
         
         if kv_offload:
             assert bsz == 1
-            self.kv_cache =  DistributedSimpleCache(self.config, max_budget=prefill+gen_len+tree_size, device=self.device, on_chip_layers=on_chip_layers, ssl=ssl)
+            self.kv_cache =  DistributedSimpleCache(
+                self.config,
+                max_budget=prefill+gen_len+tree_size,
+                device=self.device,
+                on_chip_layers=on_chip_layers,
+                ssl=ssl,
+                kv_cache_quant=kv_cache_quant,
+                kv_cache_quant_bits=kv_cache_quant_bits,
+                kv_fp16_tail=kv_fp16_tail,
+            )
             self.kv_buffer = [DistributedKVCacheBuffer(self.config, max_budget=prefill+gen_len+tree_size, device=self.device) for _ in range(2)]
             self.retrieval_cache = DistributedRetrievalCache_Seqouia(self.config, max_budget=retrieval_budget, device=self.device, prefill=prefill, chunk_size=retrieval_chunk_size, tree_size=tree_size)
         else:
