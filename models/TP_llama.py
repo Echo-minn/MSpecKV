@@ -43,6 +43,8 @@ class DistributedLlama:
         kv_cache_quant: bool = False,
         kv_cache_quant_bits: int = 8,
         kv_fp16_tail: int = 0,
+        kv_resident_gpu: bool = False,
+        kv_resident_max_layers: int = 0,
         ssl=0,
         draft=None,
         draft_cache=None,
@@ -81,6 +83,8 @@ class DistributedLlama:
                 kv_cache_quant=kv_cache_quant,
                 kv_cache_quant_bits=kv_cache_quant_bits,
                 kv_fp16_tail=kv_fp16_tail,
+                kv_resident_gpu=kv_resident_gpu,
+                kv_resident_max_layers=kv_resident_max_layers,
             )
             self.kv_buffer = [DistributedKVCacheBuffer(self.config, max_budget=prefill+gen_len+32, device=self.device) for _ in range(2)]
             self.retrieval_cache = DistributedRetrievalCache(self.config, max_budget=retrieval_budget, device=self.device, prefill=prefill, chunk_size=retrieval_chunk_size, gamma=gamma)
@@ -97,6 +101,9 @@ class DistributedLlama:
 
         self.local_num_heads = self.num_heads // world_size
         self.local_num_key_value_heads = self.num_key_value_heads // world_size
+        self._kv_prefetch_ev = [torch.cuda.Event() for _ in range(2)]
+        self._kv_compute_done_ev = [torch.cuda.Event() for _ in range(2)]
+        self._kv_offload_done_ev = [torch.cuda.Event() for _ in range(2)]
 
     def init_parameters(self, hf_model: LlamaForCausalLM):
 
@@ -214,7 +221,6 @@ class DistributedLlama:
             position_ids: torch.LongTensor=None,
             attention_mask: torch.FloatTensor=None,
             retrieval_cache=None):
-        
         # kv_len = self.kv_cache.kv_offset
         hidden_states = F.embedding(input_ids, self.embed_tokens)
 
@@ -228,18 +234,44 @@ class DistributedLlama:
                 position_ids = position_ids.unsqueeze(0)
 
         if self.kv_offload:
-            self.kv_buffer[(self.on_chip_layers) % 2].copy_kv(self.kv_cache, self.on_chip_layers)
-            for idx in range(self.num_layers):
-                if idx >= self.on_chip_layers:
-                    torch.cuda.synchronize()
+            cur_stream = torch.cuda.current_stream(self.device)
+            first_off = self.on_chip_layers
+            if first_off < self.num_layers:
+                b0 = first_off % 2
+                with torch.cuda.stream(self.load_stream):
+                    self.kv_buffer[b0].copy_kv(self.kv_cache, first_off)
+                    self._kv_prefetch_ev[b0].record(self.load_stream)
+                if first_off + 1 < self.num_layers:
+                    b1 = (first_off + 1) % 2
                     with torch.cuda.stream(self.load_stream):
-                        hidden_states = self.layer_compute(self.layers[idx], idx, hidden_states, position_ids, attention_mask, retrieval_cache)
-                        self.kv_cache.copy_back_from_buffer(self.kv_buffer[(idx) % 2], idx)
-                    if idx != self.num_layers - 1:
-                        self.kv_buffer[(idx + 1) % 2].copy_kv(self.kv_cache, idx + 1)
-                    torch.cuda.synchronize()
-                else:
+                        self.kv_buffer[b1].copy_kv(self.kv_cache, first_off + 1)
+                        self._kv_prefetch_ev[b1].record(self.load_stream)
+
+            for idx in range(self.num_layers):
+                if idx < self.on_chip_layers:
                     hidden_states = self.layer_compute(self.layers[idx], idx, hidden_states, position_ids, attention_mask, retrieval_cache)
+                    continue
+
+                buf = idx % 2
+                cur_stream.wait_event(self._kv_prefetch_ev[buf])
+
+                next_idx = idx + 1
+                if next_idx < self.num_layers:
+                    next_buf = next_idx % 2
+                    with torch.cuda.stream(self.load_stream):
+                        self.kv_buffer[next_buf].copy_kv(self.kv_cache, next_idx)
+                        self._kv_prefetch_ev[next_buf].record(self.load_stream)
+
+                hidden_states = self.layer_compute(self.layers[idx], idx, hidden_states, position_ids, attention_mask, retrieval_cache)
+                self._kv_compute_done_ev[buf].record(cur_stream)
+
+                with torch.cuda.stream(self.load_stream):
+                    self.load_stream.wait_event(self._kv_compute_done_ev[buf])
+                    self.kv_cache.copy_back_from_buffer(self.kv_buffer[buf], idx)
+                    self._kv_offload_done_ev[buf].record(self.load_stream)
+
+            if self.num_layers - 1 >= self.on_chip_layers:
+                cur_stream.wait_event(self._kv_offload_done_ev[(self.num_layers - 1) % 2])
 
         else:
             for idx in range(self.num_layers):

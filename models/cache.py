@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from numpy import dtype
 import torch
 import math
+from collections import OrderedDict
 
 class Cache:
     """
@@ -276,6 +277,8 @@ class DistributedSimpleCache(Cache):
         kv_cache_quant: bool = False,
         kv_cache_quant_bits: int = 8,
         kv_fp16_tail: int = 0,
+        kv_resident_gpu: bool = False,
+        kv_resident_max_layers: int = 0,
     ):
         self.config = config
         self.world_size = self.config.world_size
@@ -296,11 +299,14 @@ class DistributedSimpleCache(Cache):
         self.kv_quant_enabled = bool(kv_cache_quant)
         self.kv_quant_bits = int(kv_cache_quant_bits)
         self.kv_fp16_tail = int(kv_fp16_tail)
+        self.kv_resident_gpu = bool(kv_resident_gpu)
+        self.kv_resident_max_layers = int(kv_resident_max_layers)
         if self.kv_quant_bits != 8:
             raise ValueError("Only int8 KV cache quantization is supported (kv_cache_quant_bits=8).")
         self._qmax = 127
         self._eps = 1e-6
         self._k_block = 128
+        self._resident: "OrderedDict[int, tuple[torch.Tensor, torch.Tensor, int]]" = OrderedDict()
 
         self.key_cache = torch.zeros([self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device=device)
         self.value_cache = torch.zeros([self.on_chip_layers, 1, self.max_budget, self.num_heads, self.head_dim], dtype=dtype, device=device)
@@ -329,6 +335,7 @@ class DistributedSimpleCache(Cache):
             self.cpu_value_cache.zero_()
         self.key_cache.zero_()
         self.value_cache.zero_()
+        self._resident.clear()
         if self.kv_quant_enabled:
             self.cpu_key_q.zero_()
             self.cpu_value_q.zero_()
@@ -436,6 +443,60 @@ class DistributedSimpleCache(Cache):
         v = qv.to(torch.float16) * v_scale
         return k, v
 
+    def _resident_get_or_create(self, layer_off: int):
+        if not self.kv_resident_gpu or self.kv_resident_max_layers <= 0:
+            return None
+        if layer_off in self._resident:
+            k, v, valid = self._resident.pop(layer_off)
+            self._resident[layer_off] = (k, v, valid)
+            return k, v, valid
+        while len(self._resident) >= self.kv_resident_max_layers:
+            _, (k_old, v_old, _) = self._resident.popitem(last=False)
+            del k_old
+            del v_old
+        k = torch.zeros((1, self.max_budget, self.num_heads, self.head_dim), device=self.device, dtype=torch.float16)
+        v = torch.zeros((1, self.max_budget, self.num_heads, self.head_dim), device=self.device, dtype=torch.float16)
+        self._resident[layer_off] = (k, v, 0)
+        return k, v, 0
+
+    def resident_dequant_into(self, layer_idx: int, target_len: int):
+        if not self.kv_quant_enabled:
+            return None
+        if not self.kv_resident_gpu or self.kv_resident_max_layers <= 0:
+            return None
+        if layer_idx < self.on_chip_layers:
+            return None
+        layer_off = layer_idx - self.on_chip_layers
+        res = self._resident_get_or_create(layer_off)
+        if res is None:
+            return None
+        k, v, valid = res
+
+        if target_len <= valid:
+            self._resident[layer_off] = (k, v, int(target_len))
+            return k, v, int(target_len)
+
+        start = valid
+        end = int(target_len)
+        qk = self.cpu_key_q[layer_off][:, start:end].to(self.device, non_blocking=True)
+        qv = self.cpu_value_q[layer_off][:, start:end].to(self.device, non_blocking=True)
+
+        b0 = start // self._k_block
+        b1 = (end + self._k_block - 1) // self._k_block
+        scales = self.cpu_k_scale_blocks[layer_off, b0:b1].to(self.device, non_blocking=True)  # (B,H,D)
+        for bi in range(b0, b1):
+            s = max(start, bi * self._k_block)
+            e = min(end, (bi + 1) * self._k_block)
+            ss = s - start
+            ee = e - start
+            k[:, s:e].copy_(qk[:, ss:ee].to(torch.float16) * scales[bi - b0].unsqueeze(0).unsqueeze(0))
+
+        v_scale = self.cpu_v_scale[layer_off][:, start:end].to(self.device, non_blocking=True)  # (1,T,H,1)
+        v[:, start:end].copy_(qv.to(torch.float16) * v_scale.to(torch.float16))
+
+        self._resident[layer_off] = (k, v, end)
+        return k, v, end
+
     def copy_back_from_buffer(self, kv_buffer, layer_idx:int):
         layer_off = layer_idx - self.on_chip_layers
         start = self.seq_len
@@ -511,6 +572,15 @@ class DistributedKVCacheBuffer:
 
         start = self.seq_len
         end = new_len
+        if getattr(kv_cache, "kv_quant_enabled", False) and getattr(kv_cache, "kv_resident_gpu", False):
+            if layer_idx >= on_chip_layers:
+                res = kv_cache.resident_dequant_into(layer_idx, new_len)
+                if res is not None:
+                    k, v, valid = res
+                    self.key_cache = k
+                    self.value_cache = v
+                    self.seq_len = valid
+                    return
         if not getattr(kv_cache, "kv_quant_enabled", False):
             self.key_cache[:, start:end].copy_(kv_cache.cpu_key_cache[layer_idx-on_chip_layers][:, start:end], non_blocking=True)
             self.value_cache[:, start:end].copy_(kv_cache.cpu_value_cache[layer_idx-on_chip_layers][:, start:end], non_blocking=True)
