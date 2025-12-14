@@ -12,15 +12,16 @@ from tqdm import tqdm
 from .TP_layers import DistributedLlamaLayer, DistributedLlamaLayerBuffer, DistributedOffloadingConfig
 from .tensor_op import RMSNorm, TP_MLP, TP_Attention, TP_Attention_Retrieval, TP_Attention_Tree_Retrieval, TP_Attention_ssl
 import torch.distributed as dist
+import os
 from .config_yarn import LlamaConfig
 from .cache import DistributedKVCacheBuffer, DistributedSimpleCache, DistributedRetrievalCache
 from utils.sampling import norm_logits
 
 def distributed_init():
-    dist.init_process_group(backend="nccl")
-    local_rank = dist.get_rank()
-    world_size = dist.get_world_size()
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", device_id=torch.device("cuda", local_rank))
+    world_size = dist.get_world_size()
 
     return local_rank, world_size
 

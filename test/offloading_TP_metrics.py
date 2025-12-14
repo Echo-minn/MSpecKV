@@ -39,6 +39,8 @@ def parse_arguments():
     parser.add_argument('--on_chip', type=int, default=0, help='on chip layers')
     parser.add_argument('--budget', type=int,  default=12288)
     parser.add_argument('--baseline', action='store_true', help='baseline')
+    parser.add_argument('--compare', action='store_true', help='run baseline + TriForce + Quantized_TriForce')
+    parser.add_argument('--resident_layers', type=int, default=16, help='max resident layers for quantized KV')
     parser.add_argument('--file', type=str, default='')
     parser.add_argument('--seed', type=int, default=1, help='seed')
     parser.add_argument('--gamma', type=int, default=6)
@@ -97,7 +99,11 @@ results = {
     '15779proj': {
         'samples': [],
         'overall': {}
-    }
+    },
+    'quantized_triforce': {
+        'samples': [],
+        'overall': {}
+    },
 }
 
 if args.baseline:
@@ -240,4 +246,7 @@ else:
         print(colored("\n" + "=" * 80, "green"))
 
     # destory the distributed process
+    dist.destroy_process_group()
+
+if args.compare:
     dist.destroy_process_group()

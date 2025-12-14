@@ -52,7 +52,7 @@ def parse_arguments():
     parser.add_argument('--budget', type=int,  default=12288)
     parser.add_argument('--baseline', action='store_true', help='baseline')
     parser.add_argument('--file', type=str, default='')
-    parser.add_argument('--seed', type=int, default=1, help='seed')
+    parser.add_argument('--seed', type=int, default=42, help='seed')
     parser.add_argument('--tree_size', type=str, default='512')
     args = parser.parse_args()
     

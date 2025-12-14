@@ -159,6 +159,27 @@ def TriForce(tokenizer, graph_engine, input_ids, gamma=4, max_len=256, top_k=-1,
 
     return acceptance_rate, n / (time2 - time1)
 
+
+@torch.inference_mode()
+def Quantized_TriForce(tokenizer, graph_engine, input_ids, gamma=4, max_len=256, top_k=-1, top_p=0.9, temperature=0.6, verbose=False, file_path=None, dataset=None, spec_args=None, kv_cache_quant=False, kv_cache_quant_bits=8, kv_fp16_tail=0, kv_resident_gpu=True, kv_resident_max_layers=16):
+    # Quantization is implemented in the underlying engine/caches (e.g., offloading TP engines).
+    # If the caller constructed a quantized engine, TriForce already uses it.
+    _ = (kv_cache_quant, kv_cache_quant_bits, kv_fp16_tail, kv_resident_gpu, kv_resident_max_layers)
+    return TriForce(
+        tokenizer=tokenizer,
+        graph_engine=graph_engine,
+        input_ids=input_ids,
+        gamma=gamma,
+        max_len=max_len,
+        top_k=top_k,
+        top_p=top_p,
+        temperature=temperature,
+        verbose=verbose,
+        file_path=file_path,
+        dataset=dataset,
+        spec_args=spec_args,
+    )
+
 @torch.inference_mode()
 def Middle_Spec(next_token, graph_engine, gamma, verbose, tokenizer):
 
@@ -227,6 +248,12 @@ def Middle_Spec(next_token, graph_engine, gamma, verbose, tokenizer):
 ################### Dist Spec ####################
 import torch.distributed as dist
 
+def _dist_barrier():
+    if dist.is_available() and dist.is_initialized() and torch.cuda.is_available():
+        dist.barrier(device_ids=[torch.cuda.current_device()])
+    else:
+        _dist_barrier()
+
 def sample_dist(probs):
     if torch.distributed.get_rank() == 0:
         next_token = sample(probs)
@@ -234,7 +261,7 @@ def sample_dist(probs):
         next_token = torch.empty((1,1), dtype=torch.long, device=probs.device)
 
     torch.distributed.broadcast(next_token, src=0)
-    dist.barrier()
+    _dist_barrier()
     # assert next_token.item() <= probs.shape[-1], f"{next_token.item()} > {probs.shape[-1]}, probs: {probs}"
     return next_token
 
@@ -359,7 +386,7 @@ def VanillaSpecDec_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-
         for i, speculation_prob, verify_prob in zip(generated_ids, speculation_probs, verify_probs):
             r = torch.rand(1, device=llm.device)
             torch.distributed.broadcast(r, src=0)
-            dist.barrier()
+            _dist_barrier()
             
             if r <= torch.min(torch.tensor([1], device=r.device), (verify_prob[i] / speculation_prob[i])):
                 count += 1
@@ -471,7 +498,7 @@ def TriForce_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-1, top
             r = torch.rand(1, device = llm.device)
             # broadcast the random number
             torch.distributed.broadcast(r, src=0)
-            dist.barrier()
+            _dist_barrier()
             if r <= torch.min(torch.tensor([1], device=r.device), (verify_prob[i] / speculation_prob[i])):
                 count += 1
                 accepted_count += 1
@@ -552,6 +579,150 @@ def TriForce_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-1, top
 
 
 @torch.inference_mode()
+def Quantized_TriForce_Dist(tokenizer, llm, input_ids, gamma=4, max_len=256, top_k=-1, top_p=0.9, temperature=0.6, verbose=False, file_path=None, dataset=None, spec_args=None, kv_cache_quant=True, kv_cache_quant_bits=8, kv_fp16_tail=0, kv_resident_gpu=True, kv_resident_max_layers=16):
+    if kv_cache_quant:
+        if not hasattr(llm, "kv_cache") or not hasattr(llm.kv_cache, "kv_quant_enabled"):
+            raise ValueError("Quantized_TriForce_Dist expects an offloading TP llm with kv_cache_quant support.")
+        if not llm.kv_cache.kv_quant_enabled:
+            raise ValueError("llm.kv_cache.kv_quant_enabled is False; construct llm with kv_cache_quant=True.")
+        if getattr(llm.kv_cache, "kv_quant_bits", 8) != int(kv_cache_quant_bits):
+            raise ValueError(f"kv_cache_quant_bits mismatch: llm has {getattr(llm.kv_cache, 'kv_quant_bits', None)} but got {kv_cache_quant_bits}.")
+        if bool(getattr(llm.kv_cache, "kv_resident_gpu", False)) != bool(kv_resident_gpu):
+            raise ValueError("kv_resident_gpu mismatch; construct llm with kv_resident_gpu matching this flag.")
+        if int(getattr(llm.kv_cache, "kv_resident_max_layers", 0)) != int(kv_resident_max_layers):
+            raise ValueError("kv_resident_max_layers mismatch; construct llm with kv_resident_max_layers matching this flag.")
+        if int(getattr(llm.kv_cache, "kv_fp16_tail", 0)) != int(kv_fp16_tail):
+            raise ValueError("kv_fp16_tail mismatch; construct llm with kv_fp16_tail matching this flag.")
+
+    llm.reset()
+    llm.prefill(input_ids=input_ids[:, :-1])
+    logits = llm.build_retrieval_cache(input_ids=input_ids[:, -1:])
+    next_token = sample_dist(norm_logits(logits[:, -1, :], temperature=temperature, top_k=-1, top_p=top_p))
+
+    if next_token.shape == torch.Size([1]):
+        next_token = next_token.unsqueeze(0)
+
+    _ = llm.draft_run(input_ids=input_ids)
+
+    accepted_count = 0
+    draft_count = 0
+    n = 0
+
+    pos = 0
+    print_ids = []
+    print_ids.extend(next_token[0].tolist())
+
+    time1 = time.time()
+    while n < max_len:
+        if next_token.shape == torch.Size([1]):
+            next_token = next_token.unsqueeze(0)
+
+        pred_token_idx = next_token
+        verify_tokens, speculation_probs, _acc_mid = Middle_Spec_Dist(pred_token_idx, llm, gamma, False, tokenizer)
+        generated_ids = verify_tokens[1:]
+        draft_count += len(speculation_probs)
+        gamma2 = len(generated_ids)
+
+        verify_tokens = torch.cat([next_token, torch.LongTensor([generated_ids]).to(llm.device)], dim=1)
+        logits = llm.inference(input_ids=verify_tokens)
+
+        count = 0
+        verify_probs = []
+        probs = norm_logits(logits[0], temperature=temperature, top_k=top_k, top_p=top_p)
+        for i in range(gamma2 + 1):
+            verify_probs.append(probs[i])
+
+        pass_tokens = torch.full((1, gamma2 + 2), 100, device=llm.device)
+        pass_tokens[:, 0] = next_token
+
+        for i, speculation_prob, verify_prob in zip(generated_ids, speculation_probs, verify_probs):
+            r = torch.rand(1, device=llm.device)
+            torch.distributed.broadcast(r, src=0)
+            _dist_barrier()
+            if r <= torch.min(torch.tensor([1], device=r.device), (verify_prob[i] / speculation_prob[i])):
+                count += 1
+                accepted_count += 1
+                n += 1
+                pred_token_idx = torch.tensor([[i]]).to(llm.device)
+                pass_tokens[:, count] = pred_token_idx
+                if verbose:
+                    spec_stream(i, tokenizer, 'green')
+                print_ids.append(pred_token_idx.item())
+                if tokenizer.eos_token_id == i:
+                    draft_count -= gamma2 - count
+                    if llm.local_rank == 0:
+                        print('[EOS]')
+                    break
+            else:
+                n += 1
+                pred_token_idx = sample_dist(max_fn(verify_prob - speculation_prob))
+                pass_tokens[:, count + 1] = pred_token_idx
+                if verbose:
+                    spec_stream(pred_token_idx, tokenizer, 'red')
+                print_ids.append(pred_token_idx.item())
+                break
+
+            if tokenizer.eos_token_id == pred_token_idx:
+                if llm.local_rank == 0:
+                    print('[EOS]')
+                break
+
+        if tokenizer.eos_token_id == pred_token_idx:
+            break
+
+        llm.kv_cache.seq_len -= (len(generated_ids) - count)
+        llm.retrieval_cache.update_graph_cache(llm.kv_cache)
+
+        if count == len(generated_ids):
+            n += 1
+            pred_token_idx = sample_dist(verify_probs[-1])
+            pass_tokens[:, count + 1] = pred_token_idx
+            if verbose:
+                spec_stream(pred_token_idx, tokenizer, 'blue')
+            print_ids.append(pred_token_idx.item())
+            count += 1
+
+        llm.draft_run(input_ids=pass_tokens, gamma_offset=gamma2 + 1)
+        current_seq_len = llm.draft_cache.start_size + llm.draft_cache.recent_size + count
+        llm.draft_cache.evict_for_spec(current_seq_len)
+
+        generated_text = (
+            tokenizer.decode(
+                print_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=True,
+                spaces_between_special_tokens=False,
+            )
+            .strip()
+            .split(" ")
+        )
+
+        if llm.local_rank == 0:
+            now = len(generated_text) - 1
+            if now > pos:
+                print(" ".join(generated_text[pos:now]), end=" ", flush=True)
+                pos = now
+
+        next_token = pred_token_idx
+
+    time2 = time.time()
+    denom = max(draft_count, 1)
+    acceptance_rate = accepted_count / denom
+    avg_tokens = acceptance_rate * gamma
+
+    if file_path is not None:
+        header = "target,acceptance_rate,token/s,avg_tokens,prefill,gen_len,dataset,latency\n"
+        entry = f"{llm.config._name_or_path},{acceptance_rate},{max(n,1)/(time2-time1)},{avg_tokens},{input_ids.shape[1]},{n},{dataset},{(time2-time1)/max(n,1)}\n"
+        if spec_args is not None:
+            for k, v in spec_args.items():
+                header = header.replace("\n", f",{k}\n")
+                entry = entry.replace("\n", f",{v}\n")
+        log_csv(file_path, header, entry)
+
+    return avg_tokens, (time2 - time1) / max(n, 1)
+
+
+@torch.inference_mode()
 def Middle_Spec_Dist(next_token, llm, gamma, verbose, tokenizer):
     n = 0
     resample_count = 0
@@ -583,7 +754,7 @@ def Middle_Spec_Dist(next_token, llm, gamma, verbose, tokenizer):
         r = torch.rand(1, device = llm.device)
         # broadcast the random number
         torch.distributed.broadcast(r, src=0)
-        dist.barrier()
+        _dist_barrier()
         if r < torch.min(torch.tensor([1], device=llm.device), (verify_prob[n, token_idx] / speculation_prob[token_idx])):
             return_speculation_probs.append(verify_prob[n])
             return_generated_ids.append(token_idx)
