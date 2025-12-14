@@ -41,6 +41,7 @@ def parse_arguments():
     parser.add_argument('--budget', type=int, default=4096, help='retrieval budget for TriForce')
     parser.add_argument('--seed', type=int, default=1, help='seed')
     parser.add_argument('--gamma', type=int, default=8, help='speculation depth')
+    parser.add_argument('--resident_layers', type=int, default=8, help='resident layers')
     parser.add_argument('--output_csv', type=str, default='comparison.csv', help='output CSV file (use "auto" for automatic naming)')
     parser.add_argument('--output_json', type=str, default='comparison.json', help='output JSON file (use "auto" for automatic naming)')
     parser.add_argument('--separate_files', action='store_true', help='create separate files per experiment (timestamp-based)')
@@ -95,6 +96,7 @@ comparison_results = {
         'gamma': gamma,
         'world_size': world_size,
         'dataset': args.dataset,
+        'resident_layers': args.resident_layers,
         'num_samples': len(tokenized_prompts),
         'timestamp': datetime.now().isoformat()
     },
@@ -138,7 +140,7 @@ llm_triforce_quant = DistributedLlama(
     kv_cache_quant_bits=8,
     kv_fp16_tail=0,
     kv_resident_gpu=True,
-    kv_resident_max_layers=8
+    kv_resident_max_layers=args.resident_layers
 )
 
 for rank in range(world_size):
@@ -468,6 +470,7 @@ if local_rank == 0:
     comparison_results['methods']['triforce']['speedup_vs_vanilla'] = float(speedup_vs_vanilla)
     comparison_results['methods']['triforce_kv_quant']['speedup_vs_baseline'] = float(speedup_vs_baseline_quant)
     comparison_results['methods']['triforce_kv_quant']['speedup_vs_vanilla'] = float(speedup_vs_vanilla_quant)
+    comparison_results['methods']['triforce_kv_quant']['speedup_vs_triforce'] = float(speedup_vs_triforce_quant)
 
 # =============================================================================
 # SUMMARY COMPARISON
