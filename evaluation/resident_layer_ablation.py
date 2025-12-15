@@ -74,10 +74,10 @@ def parse_arguments():
     if output_csv == 'auto' or output_json == 'auto' or args.separate_files:
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
         base_name = f"{args.target}_p{args.prefill}_g{args.gamma}_b{args.budget}"
-        args.output_csv = f"results/resident_layer_ablation_{base_name}_{timestamp_str}.csv"
-        args.output_json = f"results/resident_layer_ablation_{base_name}_{timestamp_str}.json"
+        args.output_csv = f"A2/resident_layer_ablation_{base_name}_{timestamp_str}.csv"
+        args.output_json = f"A2/resident_layer_ablation_{base_name}_{timestamp_str}.json"
         # Create results directory if needed
-        os.makedirs('results', exist_ok=True)
+        os.makedirs('A2', exist_ok=True)
     
     return args
 
@@ -296,40 +296,40 @@ for sweep_idx, resident_layers in enumerate(resident_layers_values):
         }
 
         print(colored(
-            f"\n[TriForce_Baseline][resident_layers={resident_layers}] "
+            f"\n[TriForce][resident_layers={resident_layers}] "
             f"Mean Latency: {mean_baseline_latency:.4f} ± {std_baseline_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][resident_layers={resident_layers}] "
+            f"[TriForce][resident_layers={resident_layers}] "
             f"Mean Throughput: {mean_baseline_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][resident_layers={resident_layers}] "
+            f"[TriForce][resident_layers={resident_layers}] "
             f"Mean Accepted Tokens: {mean_baseline_accepted:.2f}",
             "green"
         ))
 
         print(colored(
-            f"\n[TriForce_Quant][resident_layers={resident_layers}] "
+            f"\n[MSpecKV][resident_layers={resident_layers}] "
             f"Mean Latency: {mean_quant_latency:.4f} ± {std_quant_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][resident_layers={resident_layers}] "
+            f"[MSpecKV][resident_layers={resident_layers}] "
             f"Mean Throughput: {mean_quant_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][resident_layers={resident_layers}] "
+            f"[MSpecKV][resident_layers={resident_layers}] "
             f"Mean Accepted Tokens: {mean_quant_accepted:.2f}",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][resident_layers={resident_layers}] "
+            f"[MSpecKV][resident_layers={resident_layers}] "
             f"Speedup vs TriForce Baseline: {speedup:.2f}x" if speedup is not None else
-            f"[TriForce_Quant][resident_layers={resident_layers}] Speedup vs TriForce Baseline: N/A",
+            f"[MSpecKV][resident_layers={resident_layers}] Speedup vs TriForce Baseline: N/A",
             "green"
         ))
 

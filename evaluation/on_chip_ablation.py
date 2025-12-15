@@ -26,6 +26,7 @@ from tqdm import tqdm
 import csv
 import json
 from datetime import datetime
+import gc
 
 local_rank, world_size = distributed_init()
 device = torch.device("cuda", local_rank)
@@ -59,7 +60,7 @@ def parse_arguments():
     parser.add_argument(
         '--on_chip_layers',
         type=str,
-        default='4,6,8,10,12,14,16,18,20',
+        default='4,6,8,10,12,14,16',
         help='on-chip layers'
     )
     parser.add_argument('--output_csv', type=str, default='comparison.csv', help='output CSV file (use "auto" for automatic naming)')
@@ -74,10 +75,10 @@ def parse_arguments():
     if output_csv == 'auto' or output_json == 'auto' or args.separate_files:
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
         base_name = f"{args.target}_p{args.prefill}_g{args.gamma}_b{args.budget}"
-        args.output_csv = f"results/on_chip_ablation_{base_name}_{timestamp_str}.csv"
-        args.output_json = f"results/on_chip_ablation_{base_name}_{timestamp_str}.json"
+        args.output_csv = f"B1/on_chip_ablation_{base_name}_{timestamp_str}.csv"
+        args.output_json = f"B1/on_chip_ablation_{base_name}_{timestamp_str}.json"
         # Create results directory if needed
-        os.makedirs('results', exist_ok=True)
+        os.makedirs('B1', exist_ok=True)
     
     return args
 
@@ -155,7 +156,7 @@ if local_rank == 0:
     print(colored("=" * 80, "yellow"))
 
 comparison_results['methods']['triforce_kv_quant'] = {
-    'name': 'TriForce with KV Cache Quantization',
+    'name': 'On chip layer ablation study for offloading with and without KV Cache Quantization',
     'retrieval_budget': retrieval_budget,
     'kv_cache_quant_bits': 8,
     'kv_fp16_tail': 0,
@@ -169,127 +170,172 @@ for sweep_idx, on_chip_layers in enumerate(on_chip_layers_values):
         print(colored(f"[Sweep {sweep_idx+1}/{len(on_chip_layers_values)}] on_chip_layers={on_chip_layers}", "cyan"))
         print(colored("-" * 80, "cyan"))
 
-    # Fresh cache per sweep run (avoids cross-run state)
-    draft_cache_triforce_quant = StreamingLLMEvictionCache(draft, start_size=16, recent_size=recent_size, gamma=gamma)
+    # Run baseline and quant sequentially to avoid peak-memory OOM.
+    def run_triforce_one_setting(*, quant: bool):
+        draft_cache_run = StreamingLLMEvictionCache(draft, start_size=16, recent_size=recent_size, gamma=gamma)
 
-    llm_triforce_quant = DistributedLlama(
-        model_name_or_path=model_name_or_path,
-        local_rank=local_rank,
-        world_size=world_size,
-        prefill=prefill,
-        gen_len=gen_len,
-        temperature=temperature,
-        top_p=top_p,
-        flash_attn=True,
-        retrieval_budget=retrieval_budget,  # With retrieval
-        kv_offload=True,
-        on_chip_layers=on_chip_layers,
-        draft=draft,
-        draft_cache=draft_cache_triforce_quant,
-        gamma=gamma,
-        kv_cache_quant=True,
-        kv_cache_quant_bits=8,
-        kv_fp16_tail=0,
-        kv_resident_gpu=True,
-        kv_resident_max_layers=args.resident_layers
-    )
-
-    for rank in range(world_size):
-        if local_rank == rank:
-            hf_model = LlamaForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float16, device_map='cpu')
-            llm_triforce_quant.init_parameters(hf_model=hf_model)
-            del hf_model
-        safe_barrier()
-
-    triforce_quant_latencies = []
-    triforce_quant_latency_per_token_s = []  # seconds/token (as returned by TriForce_Dist)
-    triforce_quant_accepted_tokens = []
-
-    for idx, input_ids in enumerate(tqdm(
-        tokenized_prompts,
-        desc=f"TriForce_KVQuant(on_chip_layers={on_chip_layers})",
-        disable=(local_rank != 0)
-    )):
-        input_ids = input_ids[:, :prefill].to(llm_triforce_quant.device)
-
-        avg_tokens, latency = TriForce_Dist(
-            tokenizer,
-            llm_triforce_quant,
-            input_ids,
-            gamma=gamma,
-            max_len=gen_len,
-            top_k=-1,
-            top_p=top_p,
+        llm = DistributedLlama(
+            model_name_or_path=model_name_or_path,
+            local_rank=local_rank,
+            world_size=world_size,
+            prefill=prefill,
+            gen_len=gen_len,
             temperature=temperature,
-            verbose=False,
-            file_path=None,
-            dataset=args.dataset
+            top_p=top_p,
+            flash_attn=True,
+            retrieval_budget=retrieval_budget,  # With retrieval
+            kv_offload=True,
+            on_chip_layers=on_chip_layers,
+            draft=draft,
+            draft_cache=draft_cache_run,
+            gamma=gamma,
+            kv_cache_quant=quant if quant else False,
+            kv_cache_quant_bits=8,
+            kv_fp16_tail=0,
+            kv_resident_gpu=True,
+            kv_resident_max_layers=args.resident_layers
         )
 
-        if torch.is_tensor(avg_tokens):
-            avg_tokens = avg_tokens.item()
-        if torch.is_tensor(latency):
-            latency = latency.item()
+        for rank in range(world_size):
+            if local_rank == rank:
+                hf_model = LlamaForCausalLM.from_pretrained(model_name_or_path, torch_dtype=torch.float16, device_map='cpu')
+                llm.init_parameters(hf_model=hf_model)
+                del hf_model
+            safe_barrier()
 
-        latency_per_token_s = float(latency)
-        total_latency_s = latency_per_token_s * gen_len
-        triforce_quant_latency_per_token_s.append(latency_per_token_s)
-        triforce_quant_latencies.append(total_latency_s)
-        triforce_quant_accepted_tokens.append(avg_tokens)
+        latencies = []
+        latency_per_token_s_list = []  # seconds/token (as returned by TriForce_Dist)
+        accepted_tokens_list = []
 
-        if local_rank == 0:
-            print(colored(
-                f"  Sample {idx}: {total_latency_s:.4f}s total, "
-                f"{(1.0/max(latency_per_token_s, 1e-9)):.2f} tok/s, "
-                f"{avg_tokens:.2f} accepted",
-                "green"
-            ))
+        for idx, input_ids in enumerate(tqdm(
+            tokenized_prompts,
+            desc=f"TriForce_{'KVQuant' if quant else 'Baseline'}(on_chip_layers={on_chip_layers})",
+            disable=(local_rank != 0)
+        )):
+            input_ids = input_ids[:, :prefill].to(llm.device)
+
+            avg_tokens, latency = TriForce_Dist(
+                tokenizer,
+                llm,
+                input_ids,
+                gamma=gamma,
+                max_len=gen_len,
+                top_k=-1,
+                top_p=top_p,
+                temperature=temperature,
+                verbose=False,
+                file_path=None,
+                dataset=args.dataset
+            )
+
+            if torch.is_tensor(avg_tokens):
+                avg_tokens = avg_tokens.item()
+            if torch.is_tensor(latency):
+                latency = latency.item()
+
+            latency_per_token_s = float(latency)
+            total_latency_s = latency_per_token_s * gen_len
+            latency_per_token_s_list.append(latency_per_token_s)
+            latencies.append(total_latency_s)
+            accepted_tokens_list.append(avg_tokens)
+
+            if local_rank == 0:
+                print(colored(
+                    f"  Sample {idx}: {total_latency_s:.4f}s total, "
+                    f"{(1.0/max(latency_per_token_s, 1e-9)):.2f} tok/s, "
+                    f"{avg_tokens:.2f} accepted",
+                    "green"
+                ))
+
+        safe_barrier()
+        del llm
+        safe_barrier()
+        torch.cuda.empty_cache()
+        gc.collect()
+
+        return latencies, latency_per_token_s_list, accepted_tokens_list
+
+    baseline_latencies, baseline_latency_per_token_s, baseline_accepted = run_triforce_one_setting(quant=False)
+    quant_latencies, quant_latency_per_token_s, quant_accepted = run_triforce_one_setting(quant=True)
 
     if local_rank == 0:
-        mean_triforce_quant_latency = float(np.mean(triforce_quant_latencies)) if len(triforce_quant_latencies) > 0 else None
-        std_triforce_quant_latency = float(np.std(triforce_quant_latencies)) if len(triforce_quant_latencies) > 0 else None
-        mean_triforce_quant_throughput = float(gen_len / mean_triforce_quant_latency) if mean_triforce_quant_latency and mean_triforce_quant_latency > 0 else None
-        mean_triforce_quant_accepted = float(np.mean(triforce_quant_accepted_tokens)) if len(triforce_quant_accepted_tokens) > 0 else None
-        mean_triforce_quant_latency_per_token_s = float(np.mean(triforce_quant_latency_per_token_s)) if len(triforce_quant_latency_per_token_s) > 0 else None
+        # Baseline stats
+        mean_baseline_latency = float(np.mean(baseline_latencies)) if len(baseline_latencies) > 0 else None
+        std_baseline_latency = float(np.std(baseline_latencies)) if len(baseline_latencies) > 0 else None
+        mean_baseline_throughput = float(gen_len / mean_baseline_latency) if mean_baseline_latency and mean_baseline_latency > 0 else None
+        mean_baseline_accepted = float(np.mean(baseline_accepted)) if len(baseline_accepted) > 0 else None
+        mean_baseline_latency_per_token_s = float(np.mean(baseline_latency_per_token_s)) if len(baseline_latency_per_token_s) > 0 else None
+
+        # Quant stats
+        mean_quant_latency = float(np.mean(quant_latencies)) if len(quant_latencies) > 0 else None
+        std_quant_latency = float(np.std(quant_latencies)) if len(quant_latencies) > 0 else None
+        mean_quant_throughput = float(gen_len / mean_quant_latency) if mean_quant_latency and mean_quant_latency > 0 else None
+        mean_quant_accepted = float(np.mean(quant_accepted)) if len(quant_accepted) > 0 else None
+        mean_quant_latency_per_token_s = float(np.mean(quant_latency_per_token_s)) if len(quant_latency_per_token_s) > 0 else None
+
+        speedup = (
+            float(mean_quant_throughput) / float(mean_baseline_throughput)
+            if mean_baseline_throughput and mean_quant_throughput
+            else None
+        )
 
         comparison_results['methods']['triforce_kv_quant']['sweep'][str(on_chip_layers)] = {
             'on_chip_layers': int(on_chip_layers),
             'resident_layers': args.resident_layers,
-            'mean_latency_s': mean_triforce_quant_latency,
-            'std_latency_s': std_triforce_quant_latency,
-            'mean_throughput_tok_per_s': mean_triforce_quant_throughput,
-            'mean_accepted_tokens': mean_triforce_quant_accepted,
-            'mean_latency_s_per_token': mean_triforce_quant_latency_per_token_s,
-            'samples': [
-                {
-                    'latency_s': float(lat),
-                    'throughput_tok_per_s': float(gen_len / lat) if lat > 0 else None,
-                    'accepted_tokens': float(acc)
-                }
-                for lat, acc in zip(triforce_quant_latencies, triforce_quant_accepted_tokens)
-            ]
+            'baseline': {
+                'mean_latency_s': mean_baseline_latency,
+                'std_latency_s': std_baseline_latency,
+                'mean_throughput_tok_per_s': mean_baseline_throughput,
+                'mean_accepted_tokens': mean_baseline_accepted,
+                'mean_latency_s_per_token': mean_baseline_latency_per_token_s,
+            },
+            'quant': {
+                'mean_latency_s': mean_quant_latency,
+                'std_latency_s': std_quant_latency,
+                'mean_throughput_tok_per_s': mean_quant_throughput,
+                'mean_accepted_tokens': mean_quant_accepted,
+                'mean_latency_s_per_token': mean_quant_latency_per_token_s,
+            },
+            'speedup_vs_triforce_baseline': speedup,
         }
 
         print(colored(
-            f"\n[TriForce_Quant][on_chip_layers={on_chip_layers}] "
-            f"Mean Latency: {mean_triforce_quant_latency:.4f} ± {std_triforce_quant_latency:.4f} s",
+            f"\n[TriForce][on_chip_layers={on_chip_layers}] "
+            f"Mean Latency: {mean_baseline_latency:.4f} ± {std_baseline_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][on_chip_layers={on_chip_layers}] "
-            f"Mean Throughput: {mean_triforce_quant_throughput:.2f} tok/s",
+            f"[TriForce][on_chip_layers={on_chip_layers}] "
+            f"Mean Throughput: {mean_baseline_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][on_chip_layers={on_chip_layers}] "
-            f"Mean Accepted Tokens: {mean_triforce_quant_accepted:.2f}",
+            f"[TriForce][on_chip_layers={on_chip_layers}] "
+            f"Mean Accepted Tokens: {mean_baseline_accepted:.2f}",
             "green"
         ))
 
-    safe_barrier()
-    del llm_triforce_quant
-    safe_barrier()
-    torch.cuda.empty_cache()
+        print(colored(
+            f"\n[MSpecKV][on_chip_layers={on_chip_layers}] "
+            f"Mean Latency: {mean_quant_latency:.4f} ± {std_quant_latency:.4f} s",
+            "green"
+        ))
+        print(colored(
+            f"[MSpecKV][on_chip_layers={on_chip_layers}] "
+            f"Mean Throughput: {mean_quant_throughput:.2f} tok/s",
+            "green"
+        ))
+        print(colored(
+            f"[MSpecKV][on_chip_layers={on_chip_layers}] "
+            f"Mean Accepted Tokens: {mean_quant_accepted:.2f}",
+            "green"
+        ))
+        print(colored(
+            f"[MSpecKV][on_chip_layers={on_chip_layers}] "
+            f"Speedup vs TriForce Baseline: {speedup:.2f}x" if speedup is not None else
+            f"[MSpecKV][on_chip_layers={on_chip_layers}] Speedup vs TriForce Baseline: N/A",
+            "green"
+        ))
 
 # Save sweep results
 if local_rank == 0:
@@ -313,23 +359,37 @@ if local_rank == 0:
             writer.writerow([
                 'on_chip_layers',
                 'resident_layers',
-                'mean_latency_s',
-                'std_latency_s',
-                'mean_throughput_tok_per_s',
-                'mean_accepted_tokens',
-                'mean_latency_s_per_token'
+                'baseline_mean_latency_s',
+                'baseline_std_latency_s',
+                'baseline_mean_throughput_tok_per_s',
+                'baseline_mean_accepted_tokens',
+                'baseline_mean_latency_s_per_token',
+                'quant_mean_latency_s',
+                'quant_std_latency_s',
+                'quant_mean_throughput_tok_per_s',
+                'quant_mean_accepted_tokens',
+                'quant_mean_latency_s_per_token',
+                'speedup_vs_triforce_baseline',
             ])
             sweep_dict = comparison_results['methods']['triforce_kv_quant']['sweep']
             for on_chip_layers in on_chip_layers_values:
                 row = sweep_dict.get(str(on_chip_layers), {})
+                baseline_row = row.get('baseline', {}) if isinstance(row, dict) else {}
+                quant_row = row.get('quant', {}) if isinstance(row, dict) else {}
                 writer.writerow([
                     on_chip_layers,
                     args.resident_layers,
-                    row.get('mean_latency_s'),
-                    row.get('std_latency_s'),
-                    row.get('mean_throughput_tok_per_s'),
-                    row.get('mean_accepted_tokens'),
-                    row.get('mean_latency_s_per_token')
+                    baseline_row.get('mean_latency_s'),
+                    baseline_row.get('std_latency_s'),
+                    baseline_row.get('mean_throughput_tok_per_s'),
+                    baseline_row.get('mean_accepted_tokens'),
+                    baseline_row.get('mean_latency_s_per_token'),
+                    quant_row.get('mean_latency_s'),
+                    quant_row.get('std_latency_s'),
+                    quant_row.get('mean_throughput_tok_per_s'),
+                    quant_row.get('mean_accepted_tokens'),
+                    quant_row.get('mean_latency_s_per_token'),
+                    row.get('speedup_vs_triforce_baseline') if isinstance(row, dict) else None,
                 ])
         print(colored(f"\nSaved CSV sweep summary to: {output_csv}", "yellow"))
 

@@ -75,10 +75,10 @@ def parse_arguments():
     if output_csv == 'auto' or output_json == 'auto' or args.separate_files:
         timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
         base_name = f"{args.target}_p{args.prefill}_g{args.gamma}_b{args.budget}"
-        args.output_csv = f"results/cxt_len_ablation_{base_name}_{timestamp_str}.csv"
-        args.output_json = f"results/cxt_len_ablation_{base_name}_{timestamp_str}.json"
+        args.output_csv = f"A1/cxt_len_ablation_{base_name}_{timestamp_str}.csv"
+        args.output_json = f"A1/cxt_len_ablation_{base_name}_{timestamp_str}.json"
         # Create results directory if needed
-        os.makedirs('results', exist_ok=True)
+        os.makedirs('A1', exist_ok=True)
     
     return args
 
@@ -307,38 +307,38 @@ for sweep_idx, prefill_length in enumerate(prefill_lengths_values):
 
         # Print results from baseline TriForce
         print(colored(
-            f"\n[TriForce_Baseline][prefill_length={prefill_length}] "
+            f"\n[TriForce][prefill_length={prefill_length}] "
             f"Mean Latency: {mean_triforce_baseline_latency:.4f} ± {std_triforce_baseline_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][prefill_length={prefill_length}] "
+            f"[TriForce][prefill_length={prefill_length}] "
             f"Mean Throughput: {mean_triforce_baseline_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][prefill_length={prefill_length}] "
+            f"[TriForce][prefill_length={prefill_length}] "
             f"Mean Accepted Tokens: {mean_triforce_baseline_accepted:.2f}",
             "green"
         ))
         # Print results from quantized TriForce
         print(colored(
-            f"\n[TriForce_Quant][prefill_length={prefill_length}] "
+            f"\n[MSpecKV][prefill_length={prefill_length}] "
             f"Mean Latency: {mean_triforce_quant_latency:.4f} ± {std_triforce_quant_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][prefill_length={prefill_length}] "
+            f"[MSpecKV][prefill_length={prefill_length}] "
             f"Mean Throughput: {mean_triforce_quant_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][prefill_length={prefill_length}] "
+            f"[MSpecKV][prefill_length={prefill_length}] "
             f"Mean Accepted Tokens: {mean_triforce_quant_accepted:.2f}",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][prefill_length={prefill_length}] "
+            f"[MSpecKV][prefill_length={prefill_length}] "
             f"Speedup vs TriForce Baseline: {mean_triforce_speedup:.2f}x",
             "green"
         ))

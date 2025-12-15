@@ -301,40 +301,40 @@ for sweep_idx, gen_len_sweep in enumerate(gen_lens_values):
         }
 
         print(colored(
-            f"\n[TriForce_Baseline][gen_len={gen_len_sweep}] "
+            f"\n[TriForce][gen_len={gen_len_sweep}] "
             f"Mean Latency: {mean_baseline_latency:.4f} ± {std_baseline_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][gen_len={gen_len_sweep}] "
+            f"[TriForce][gen_len={gen_len_sweep}] "
             f"Mean Throughput: {mean_baseline_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Baseline][gen_len={gen_len_sweep}] "
+            f"[TriForce][gen_len={gen_len_sweep}] "
             f"Mean Accepted Tokens: {mean_baseline_accepted:.2f}",
             "green"
         ))
 
         print(colored(
-            f"\n[TriForce_Quant][gen_len={gen_len_sweep}] "
+            f"\n[MSpecKV][gen_len={gen_len_sweep}] "
             f"Mean Latency: {mean_quant_latency:.4f} ± {std_quant_latency:.4f} s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][gen_len={gen_len_sweep}] "
+            f"[MSpecKV][gen_len={gen_len_sweep}] "
             f"Mean Throughput: {mean_quant_throughput:.2f} tok/s",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][gen_len={gen_len_sweep}] "
+            f"[MSpecKV][gen_len={gen_len_sweep}] "
             f"Mean Accepted Tokens: {mean_quant_accepted:.2f}",
             "green"
         ))
         print(colored(
-            f"[TriForce_Quant][gen_len={gen_len_sweep}] "
+            f"[MSpecKV][gen_len={gen_len_sweep}] "
             f"Speedup vs TriForce Baseline: {speedup:.2f}x" if speedup is not None else
-            f"[TriForce_Quant][gen_len={gen_len_sweep}] Speedup vs TriForce Baseline: N/A",
+            f"[MSpecKV][gen_len={gen_len_sweep}] Speedup vs TriForce Baseline: N/A",
             "green"
         ))
 

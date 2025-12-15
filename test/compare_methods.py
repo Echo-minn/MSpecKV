@@ -199,9 +199,9 @@ if local_rank == 0:
                     for lat, acc in zip(triforce_quant_latencies, triforce_quant_accepted_tokens)]
     }
     
-    print(colored(f"\n[TriForce_Quant] Mean Latency: {mean_triforce_quant_latency:.4f} ± {std_triforce_quant_latency:.4f} s", "green"))
-    print(colored(f"[TriForce_Quant] Mean Throughput: {mean_triforce_quant_throughput:.2f} tok/s", "green"))
-    print(colored(f"[TriForce_Quant] Mean Accepted Tokens: {mean_triforce_quant_accepted:.2f}", "green"))
+    print(colored(f"\n[MSpecKV] Mean Latency: {mean_triforce_quant_latency:.4f} ± {std_triforce_quant_latency:.4f} s", "green"))
+    print(colored(f"[MSpecKV] Mean Throughput: {mean_triforce_quant_throughput:.2f} tok/s", "green"))
+    print(colored(f"[MSpecKV] Mean Accepted Tokens: {mean_triforce_quant_accepted:.2f}", "green"))
 
 dist.barrier()
 del llm_triforce_quant
