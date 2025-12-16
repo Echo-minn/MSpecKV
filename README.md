@@ -78,7 +78,7 @@ done
 | 16 | 9.23 ± 1.05 | 20.01 ± 2.47 | 10.78 ± 1.96 | 2.17 ± 0.20 |
 | 18 | 9.53 ± 0.73 | 22.08 ± 1.92 | 12.55 ± 1.84 | 2.32 ± 0.23 |
 
-### Output Length Sensitivity(B2)
+## Output Length Sensitivity(B2)
 **Run**:
 
 ```bash
