@@ -94,7 +94,7 @@ Saved JSON sweep results to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_
 SPEEDUP SUMMARY (latency-based)
 ================================================================================
 
- prefill | vanilla_vs_base | triforce_vs_base | kvquant_vs_base | kvquant_vs_triforce
+ prefill | vanilla_vs_base | no_kv_quant_vs_base | kv_quant_vs_base | quant_vs_no_quant
 --------------------------------------------------------------------------------------
     8192 |           1.17x |           3.25x |           4.75x |              1.46x
    16384 |           1.06x |           3.76x |           8.01x |              2.13x
@@ -130,7 +130,7 @@ Saved JSON sweep results to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_
 SPEEDUP SUMMARY (latency-based)
 ================================================================================
 
- prefill | vanilla_vs_base | triforce_vs_base | kvquant_vs_base | kvquant_vs_triforce
+ prefill | vanilla_vs_base | no_kv_quant_vs_base | kv_quant_vs_base | kv_quant_vs_no_kv_quant
 --------------------------------------------------------------------------------------
     8192 |           1.18x |           3.04x |           4.97x |              1.64x
    16384 |           1.06x |           3.80x |           7.84x |              2.06x

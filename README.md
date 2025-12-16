@@ -1,115 +1,104 @@
-<div align="center">
-<h1><img src="static/images/triforce.png" height="40px" align="top"/> TriForce: Lossless Acceleration of Long Sequence <br> Generation with Hierarchical Speculative Decoding
-</h1>
+# MSpecKV
 
+Long-context inference in large language models is increasingly bottlenecked by key–value (KV) cache traffic,
+including offloading, transfer, and memory bandwidth costs, which scale linearly with context length and can
+dominate computation. While speculative decoding techniques reduce redundant computation, they retain full-
+precision KV caches and therefore fail to address this memory bottleneck. We present MSpecKV, a plug-and-play
+multilevel speculative decoding framework that augmented with KV-cache quantization and GPU-resident KV
+reuse to reduce KV movement without modifying attention kernels or retraining models. MSpecKV stores
+offloaded KV in quantized form and reconstructs only the necessary subsets on demand, while maintaining high
+speculative acceptance. Across prefill lengths from 8K to 32K, MSpecKV improves throughput by up to 14.1×
+over naive autoregressive decoding and up to 3.8× over non-quantized variant, with comparable acceptance rates.
+These results demonstrate that reducing KV-cache traffic is critical for scalable long-context serving, and that
+quantization combined with structured speculative decoding provides a practical and effective solution. 
 
-**training-free, accelerate long sequence generation**
-</div>
-<div align="center">
-<b><a href="https://github.com/preminstrel">Hanshi Sun</a></b><sup>1</sup>,
-<b><a href="https://github.com/dreaming-panda">Zhuoming Chen</a></b><sup>1</sup>,
-<b><a href="https://github.com/Hanyuezhuohua">Xinyu Yang</a></b><sup>1</sup>,
-<b><a href="https://github.com/yuandong-tian">Yuandong Tian</a></b><sup>2</sup>,
-<b><a href="https://github.com/keroro824">Beidi Chen</a></b><sup>1,2</sup>
-</div>
+## Recorded Video
+The recorded video is available at: https://youtu.be/fJIsocqpJF4
 
-<div align="center">
-<sup>1</sup>Carnegie Mellon University
-<sup>2</sup>Meta AI (FAIR)
-</div>
+## Evaluation Results(A1)
 
-<div align="center">
-[<a href="https://arxiv.org/abs/2404.11912">Paper</a>] | [<a href="https://infini-ai-lab.github.io/TriForce">Blog</a>]
-</div>
-<br>
-<div align="center">
-<img src="static/images/TriForce.gif" align="top"/>
-<figcaption>serving <a href="https://huggingface.co/LargeWorldModel/LWM-Text-Chat-128K">LWM-Text-Chat-128K</a> with offloading on 2x RTX 4090s (prefill 127K contexts)</figcaption>
-</div>
-<br>
+```shell
+================================================================================
+SPEEDUP SUMMARY (latency-based)
+================================================================================
 
-<div align="center">
-<img src="static/images/Sys_readme.png" align="top"/>
-<figcaption>TriForce Framework</figcaption>
-</div>
-
-## Environment Set Up
-```bash
-conda create -n TriForce python=3.9
-conda activate TriForce
-
-pip install -r requirements.txt
-pip install flash-attn --no-build-isolation # install flash-attn
+ prefill | vanilla_vs_base | no_kv_quant_vs_base | kv_quant_vs_base | quant_vs_no_quant
+--------------------------------------------------------------------------------------
+    8192 |           1.17x |           3.25x |           4.75x |              1.46x
+   16384 |           1.06x |           3.76x |           8.01x |              2.13x
+   24576 |           1.23x |           4.50x |          12.94x |              2.87x
+   32768 |           1.21x |           3.92x |          14.45x |              3.69x
 ```
 
-## Evaluations
-Currently, only long-context Llama models are supported (including [Llama2-7B-128K](https://huggingface.co/NousResearch/Yarn-Llama-2-7b-128k), [Llama2-13B-128K](https://huggingface.co/NousResearch/Yarn-Llama-2-13b-128k), [LWM-Text-128K](https://huggingface.co/LargeWorldModel/LWM-Text-128K), [LWM-Text-Chat-128K](https://huggingface.co/LargeWorldModel/LWM-Text-Chat-128K)).
-
-### On-Chip
-On-chip results can be reproduced on an A100 by running the following command. `--prefill` specifies the context length of the prompt, and `--budget` specifies the budget of the retrieval cache. `chunk_size` specifies the chunk size of the KV cache. `top_p` and `temp` are the sampling hyperparameters, which are set to 0.9 and 0.6 by default. `gamma` is the number of speculative decoding steps. You should observe a 2.2x speedup by running the following command on a single A100. `gs` contains 20 samples from PG-19, `128k` contains 128K samples, and `lwm` contains samples from NarrativeQA.
+## Resident Layer Abalation(A2)
+**Run (final)**:
 
 ```bash
-# TriForce, on A100
-CUDA_VISIBLE_DEVICES=0 python test/on_chip.py --prefill 124928 --budget 4096 \
- --chunk_size 8 --top_p 0.9 --temp 0.6 --gamma 6
+cd /opt/dlami/nvme/mira/.www/TriForce
+for s in 1 2 3; do
+  CUDA_VISIBLE_DEVICES=7 OMP_NUM_THREADS=48 torchrun --nproc_per_node=1 evaluation/resident_layer_ablation.py \
+    --dataset demo --target llama-7B-128K \
+    --budget 4096 --on_chip 16 --gamma 8 \
+    --prefill 16384 --gen_len 256 \
+    --resident_layers_values "0,8,16" \
+    --seed $s --output_json auto --output_csv /dev/null
+done
 ```
-### Offloading
-#### Offloading with Tensor Parallelism
-Our framework supports tensor parallelism for offloading settings. The `--nproc_per_node` should be set to the number of GPUs used for offloading. The following command demonstrates how to use tensor parallelism with 2 GPUs. It should be noted that RTX 4090s do not support CUDA Graph for tensor parallelism (while A100 does). Therefore, we disabled CUDA Graph for this setting. `--on_chip` specifies the number of layers' KV cache that are on-chip, which can be adjusted based on hardware. The performance of offloading significantly depends on the bandwidth of PCIE. In order to get accurate results, it is best to ensure that the bandwidth is not used by other programs.
+
+**Throughput**
+
+| resident_layers | baseline | quant | delta | speedup |
+|---:|---:|---:|---:|---:|
+| 0 | 12.42 ± 4.40 | 13.21 ± 3.58 | 0.78 ± 1.17 | 1.09 ± 0.10 |
+| 8 | 12.18 ± 4.59 | 14.89 ± 4.31 | 2.71 ± 1.17 | 1.26 ± 0.17 |
+| 16 | 8.50 ± 1.31 | 24.12 ± 1.94 | 15.62 ± 2.53 | 2.89 ± 0.56 |
+
+## On-Chip Layer Abalation(B1)
+**Run**:
 
 ```bash
-# TriForce, on 2x RTX 4090 GPUs
-CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=48 torchrun --nproc_per_node=2 \
-test/offloading_TP.py --budget 12288 --prefill 130048 --dataset gs \
---target llama-7B-128K --on_chip 9 --gamma 16
+cd /opt/dlami/nvme/mira/.www/TriForce
+for s in 1 2 3; do
+  CUDA_VISIBLE_DEVICES=7 OMP_NUM_THREADS=48 torchrun --nproc_per_node=1 evaluation/on_chip_ablation.py \
+    --dataset demo --target llama-7B-128K \
+    --budget 4096 --gamma 8 \
+    --prefill 16384 --gen_len 256 \
+    --resident_layers 16 --on_chip_layers "4,8,12,16,18" \
+    --seed $s --output_json auto --output_csv /dev/null
+done
 ```
 
-#### Offloading without Tensor Parallelism
-We recommend using 2x RTX 4090s for offloading since the encoding time is much shorter and the generation latency is lower. But if you only have 1x RTX 4090, you can still run the following command. Since the budget is smaller, the average accepted token length is shorter.
+**Throughput**
+
+| on_chip_layers | baseline | quant | delta | speedup |
+|---:|---:|---:|---:|---:|
+| 4 | 6.72 ± 0.52 | 9.74 ± 0.85 | 3.02 ± 1.36 | 1.46 ± 0.25 |
+| 8 | 7.52 ± 1.58 | 9.69 ± 1.55 | 2.18 ± 2.13 | 1.32 ± 0.35 |
+| 12 | 8.19 ± 0.68 | 10.89 ± 0.61 | 2.70 ± 0.74 | 1.33 ± 0.11 |
+| 16 | 9.23 ± 1.05 | 20.01 ± 2.47 | 10.78 ± 1.96 | 2.17 ± 0.20 |
+| 18 | 9.53 ± 0.73 | 22.08 ± 1.92 | 12.55 ± 1.84 | 2.32 ± 0.23 |
+
+### Output Length Sensitivity(B2)
+**Run**:
 
 ```bash
-# TriForce, CUDA Graph
-# Huggingface backend, and cuda graph may take some extra HBM
-CUDA_VISIBLE_DEVICES=0 python test/offloading.py --prefill 130048 \
---chunk_size 8 --temp 0.6 --top_p 0.9 --gamma 12 --dataset gs \
---budget 8192 --target llama-7B-128K
-
-# TriForce, overlapping computation and loading
-# overlapping may take some extra HBM
-CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=48 torchrun --nproc_per_node=1 \
-test/offloading_TP.py --budget 8192 --prefill 130048 --dataset gs \
---target llama-7B-128K --on_chip 0 --gamma 12
+cd /opt/dlami/nvme/mira/.www/TriForce
+for s in 1 2 3; do
+  CUDA_VISIBLE_DEVICES=7 OMP_NUM_THREADS=48 torchrun --nproc_per_node=1 evaluation/output_len_ablation.py \
+    --dataset demo --target llama-7B-128K \
+    --budget 4096 --on_chip 16 --gamma 8 --resident_layers 16 \
+    --prefill 8192 --gen_lens "256,512,768,1024,1536,2048" \
+    --seed $s --output_json auto --output_csv /dev/null
+done
 ```
 
+**Throughput**
 
-#### Baseline
-For offloading, we provide an implementation of the auto-regressive baseline for comparison purposes. If the performance of TriForce does not meet expectations, which may be due to low PCIE bandwidth, we advise evaluating the baseline's performance on identical hardware. To demonstrate how to execute the baseline with different hardware configurations, here are the commands for running it on two RTX 4090 GPUs and separately on a single RTX 4090 GPU.
-
-```bash
-# baseline, 2x RTX 4090s
-CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=48 torchrun --nproc_per_node=2 \
-test/offloading_TP.py --budget 0 --prefill 130048 --dataset demo \
---target lwm-128K --on_chip 12 --baseline
-
-# baseline, 1x RTX 4090
-CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=48 torchrun --nproc_per_node=1 \
-test/offloading_TP.py --budget 0 --prefill 130048 --dataset demo \
---target lwm-128K --on_chip 2 --baseline
-```
-
-## Citation
-If you find TriForce useful or relevant to your project and research, please kindly cite our paper:
-
-```bibtex
-@article{sun2024triforce,
-  title={Triforce: Lossless acceleration of long sequence generation with hierarchical speculative decoding},
-  author={Sun, Hanshi and Chen, Zhuoming and Yang, Xinyu and Tian, Yuandong and Chen, Beidi},
-  journal={arXiv preprint arXiv:2404.11912},
-  year={2024}
-}
-```
-
-## FAQ
-1. **Environment Issues**
-
-   Ensure you are using `transformers==4.37.2` because the `apply_rotary_pos_emb` API has changed in more recent versions of transformers. Additionally, some environment issues (e.g., incompatibility with the latest flash-attn) can be resolved by setting  `torch==2.2.1+cu121` and `flash_attn==2.5.7`. For more details, please refer to [issue #7](https://github.com/Infini-AI-Lab/TriForce/issues/7).
+| x | baseline | quant | delta | speedup |
+|---:|---:|---:|---:|---:|
+| 256 | 18.14 ± 1.07 | 24.74 ± 1.73 | 6.61 ± 2.69 | 1.37 ± 0.17 |
+| 512 | 18.34 ± 1.54 | 28.81 ± 4.91 | 10.47 ± 3.73 | 1.57 ± 0.17 |
+| 768 | 19.94 ± 1.72 | 25.71 ± 1.87 | 5.77 ± 3.07 | 1.30 ± 0.17 |
+| 1024 | 19.86 ± 0.24 | 27.75 ± 1.61 | 7.89 ± 1.40 | 1.40 ± 0.07 |
+| 1536 | 19.87 ± 0.31 | 28.03 ± 3.86 | 8.16 ± 3.79 | 1.41 ± 0.19 |
+| 2048 | 19.42 ± 1.26 | 31.12 ± 2.08 | 11.70 ± 2.96 | 1.61 ± 0.19 |
