@@ -94,10 +94,16 @@ def _detect_x_key_from_sweep(sweep: Dict[str, Any]) -> Optional[str]:
 
 def _get_metric(block: Dict[str, Any], metric: str) -> float:
     if metric == "throughput":
+        if "mean_throughput_tok_per_s" not in block:
+            raise KeyError("mean_throughput_tok_per_s")
         return float(block["mean_throughput_tok_per_s"])
     if metric == "latency":
+        if "mean_latency_s" not in block:
+            raise KeyError("mean_latency_s")
         return float(block["mean_latency_s"])
     if metric == "accepted":
+        if "mean_accepted_tokens" not in block:
+            raise KeyError("mean_accepted_tokens")
         return float(block["mean_accepted_tokens"])
     raise ValueError(f"Unknown metric: {metric}")
 
@@ -124,6 +130,17 @@ def _load_rows(path: str, metric: str) -> List[Row]:
     x_key = _detect_x_key_from_sweep(sweep)
 
     rows: List[Row] = []
+    # Support both JSON schemas:
+    # - Old: methods['triforce_kv_quant']['sweep'][x] has nested {'baseline': {...}, 'quant': {...}}
+    # - New: methods['triforce']['sweep'][x] is baseline, methods['triforce_kv_quant']['sweep'][x] is quant (flat)
+    is_old_nested = False
+    for _k, _entry in sweep.items():
+        if isinstance(_entry, dict) and ("baseline" in _entry or "quant" in _entry):
+            is_old_nested = True
+            break
+
+    triforce_baseline_sweep = methods.get("triforce", {}).get("sweep", {}) if isinstance(methods, dict) else {}
+
     for k, entry in sweep.items():
         if not isinstance(entry, dict):
             continue
@@ -136,10 +153,33 @@ def _load_rows(path: str, metric: str) -> List[Row]:
                 raise ValueError(f"{path}: cannot infer x value for sweep key {k!r}")
         x_int = int(x_val)
 
-        baseline_block = entry.get("baseline", {})
-        quant_block = entry.get("quant", {})
-        b = _get_metric(baseline_block, metric)
-        q = _get_metric(quant_block, metric)
+        if is_old_nested:
+            baseline_block = entry.get("baseline", {})
+            quant_block = entry.get("quant", {})
+        else:
+            # New flat format: kv-quant entry is `entry`, baseline is stored under methods['triforce']['sweep'].
+            if not isinstance(triforce_baseline_sweep, dict):
+                raise ValueError(
+                    f"{path}: expected methods.triforce.sweep for baseline comparison, "
+                    f"but found {type(triforce_baseline_sweep).__name__}"
+                )
+            baseline_block = triforce_baseline_sweep.get(k, {})
+            quant_block = entry
+
+        try:
+            b = _get_metric(baseline_block, metric)
+        except KeyError as e:
+            raise KeyError(
+                f"{path}: missing {e!s} in baseline block. "
+                f"Schema hint: old format needs sweep[x].baseline.*, new format needs methods.triforce.sweep[x].*"
+            ) from e
+        try:
+            q = _get_metric(quant_block, metric)
+        except KeyError as e:
+            raise KeyError(
+                f"{path}: missing {e!s} in quant block. "
+                f"Schema hint: old format needs sweep[x].quant.*, new format needs methods.triforce_kv_quant.sweep[x].*"
+            ) from e
         d = q - b
 
         # Define a consistent "ratio" where >1 means better for the metric.

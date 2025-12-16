@@ -37,35 +37,122 @@ done
 **Result**:
 #### Throughput
 
-| prefill_length | baseline | quant | delta (quant-baseline) | speedup (quant/baseline) |
-|---:|---:|---:|---:|---:|
-| 8192 | 14.83 ± 0.71 | 22.94 ± 0.70 | 8.10 ± 1.41 | 1.55 ± 0.12 |
-| 16384 | 9.79 ± 0.12 | 20.50 ± 0.20 | 10.71 ± 0.32 | 2.09 ± 0.05 |
-| 24576 | 6.86 ± 1.34 | 22.78 ± 0.50 | 15.93 ± 1.84 | 3.39 ± 0.74 |
-| 32768 | 4.93 ± 0.29 | 19.35 ± 0.62 | 14.42 ± 0.90 | 3.94 ± 0.35 |
+| prefill_length | baseline | vanilla_specdec | triforce | triforce_kv_quant | speedup_vs_baseline:vanilla_specdec | speedup_vs_baseline:triforce | speedup_vs_baseline:triforce_kv_quant |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 4.72 ± 0.01 | 5.56 ± 0.03 | 14.61 ± 0.63 | 22.86 ± 0.51 | 1.18x | 3.09x | 4.84x |
+| 16384 | 2.58 ± 0.02 | 2.83 ± 0.16 | 9.86 ± 0.16 | 21.54 ± 1.80 | 1.10x | 3.83x | 8.36x |
+| 24576 | 1.73 ± 0.01 | 2.09 ± 0.08 | 6.55 ± 1.09 | 21.37 ± 2.48 | 1.21x | 3.78x | 12.33x |
+| 32768 | 1.31 ± 0.00 | 1.57 ± 0.01 | 4.86 ± 0.24 | 18.50 ± 1.54 | 1.20x | 3.71x | 14.14x |
 
 
 #### Latency
 
-| prefill_length | baseline | quant | delta (quant-baseline) | speedup (baseline/quant) |
-|---:|---:|---:|---:|---:|
-| 8192 | 17.28 ± 0.83 | 11.17 ± 0.34 | -6.11 ± 1.17 | 1.55 ± 0.12 |
-| 16384 | 26.16 ± 0.33 | 12.49 ± 0.12 | -13.67 ± 0.45 | 2.09 ± 0.05 |
-| 24576 | 38.05 ± 7.43 | 11.24 ± 0.25 | -26.81 ± 7.68 | 3.39 ± 0.74 |
-| 32768 | 52.03 ± 3.01 | 13.23 ± 0.42 | -38.80 ± 3.44 | 3.94 ± 0.35 |
+| prefill_length | baseline | vanilla_specdec | triforce | triforce_kv_quant | speedup_vs_baseline:vanilla_specdec | speedup_vs_baseline:triforce | speedup_vs_baseline:triforce_kv_quant |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 54.21 ± 0.11 | 46.05 ± 0.21 | 17.54 ± 0.74 | 11.20 ± 0.25 | 1.18x | 3.09x | 4.84x |
+| 16384 | 99.32 ± 0.76 | 90.52 ± 5.08 | 25.96 ± 0.42 | 11.94 ± 0.95 | 1.10x | 3.83x | 8.32x |
+| 24576 | 147.74 ± 0.73 | 122.48 ± 4.94 | 39.77 ± 6.04 | 12.10 ± 1.50 | 1.21x | 3.71x | 12.21x |
+| 32768 | 195.71 ± 0.31 | 162.91 ± 0.75 | 52.80 ± 2.51 | 13.90 ± 1.19 | 1.20x | 3.71x | 14.08x |
 
 
 #### Accepted
 
-| prefill_length | baseline | quant | delta (quant-baseline) |
-|---:|---:|---:|---:|
-| 8192 | 6.95 ± 0.28 | 6.45 ± 0.50 | -0.50 ± 0.78 |
-| 16384 | 6.38 ± 0.22 | 5.32 ± 0.10 | -1.06 ± 0.32 |
-| 24576 | 5.53 ± 1.46 | 5.68 ± 0.09 | 0.15 ± 1.37 |
-| 32768 | 4.65 ± 0.68 | 5.15 ± 0.09 | 0.50 ± 0.59 |
+| prefill_length | baseline | vanilla_specdec | triforce | triforce_kv_quant |
+| ---: | ---: | ---: | ---: | ---: |
+| 8192 | NA | 0.36 ± 0.02 | 6.97 ± 0.20 | 6.61 ± 0.45 |
+| 16384 | NA | 0.19 ± 0.08 | 6.36 ± 0.16 | 5.70 ± 0.66 |
+| 24576 | NA | 0.28 ± 0.04 | 5.26 ± 1.13 | 5.36 ± 0.56 |
+| 32768 | NA | 0.25 ± 0.00 | 4.56 ± 0.51 | 4.87 ± 0.50 |
 
-**Result analysis**:
-Across the context-length sweep, our KV-cache quantization method delivers a clear and growing throughput advantage as prefill increases. The baseline throughput drops sharply from 14.83 ± 0.71 tok/s at 8K to 4.93 ± 0.29 tok/s at 32K, while the quantized variant remains much more stable (about 19–23 tok/s across the same range). As a result, the speedup increases monotonically with context length, from 1.55 ± 0.12× (8K) to 3.94 ± 0.35× (32K). Latency shows the same pattern, with the quantized method reducing end-to-end latency by 6.11 ± 1.17 s at 8K and by 38.80 ± 3.44 s at 32K, corresponding to the same speedup factors when measured as baseline/quant latency.
+**Supplementary result**:
+
+```shell
+[Baseline][p=8192] Latency: 54.2066 ± 0.0000 s | Throughput: 4.72 tok/s
+[VanillaSpecDec][p=8192] Latency: 46.1742 ± 0.0000 s | Throughput: 5.54 tok/s | Accepted: 0.35 | Speedup vs Baseline: 1.17x
+[TriForce][p=8192] Latency: 16.6913 ± 0.0000 s | Throughput: 15.34 tok/s | Accepted: 7.15 | Speedup vs Baseline: 3.25x
+[MSpecKV][p=8192] Latency: 11.4070 ± 0.0000 s | Throughput: 22.44 tok/s | Accepted: 6.10 | Speedup vs Baseline: 4.75x | Speedup vs TriForce: 1.46x
+
+[Baseline][p=16384] Latency: 99.3475 ± 0.0000 s | Throughput: 2.58 tok/s
+[VanillaSpecDec][p=16384] Latency: 93.8585 ± 0.0000 s | Throughput: 2.73 tok/s | Accepted: 0.15 | Speedup vs Baseline: 1.06x
+[TriForce][p=16384] Latency: 26.3901 ± 0.0000 s | Throughput: 9.70 tok/s | Accepted: 6.23 | Speedup vs Baseline: 3.76x
+[MSpecKV][p=16384] Latency: 12.4009 ± 0.0000 s | Throughput: 20.64 tok/s | Accepted: 5.39 | Speedup vs Baseline: 8.01x | Speedup vs TriForce: 2.13x
+
+[Baseline][p=24576] Latency: 147.7001 ± 0.0000 s | Throughput: 1.73 tok/s
+[VanillaSpecDec][p=24576] Latency: 119.9019 ± 0.0000 s | Throughput: 2.14 tok/s | Accepted: 0.30 | Speedup vs Baseline: 1.23x
+[TriForce][p=24576] Latency: 32.7935 ± 0.0000 s | Throughput: 7.81 tok/s | Accepted: 6.56 | Speedup vs Baseline: 4.50x
+[MSpecKV][p=24576] Latency: 11.4145 ± 0.0000 s | Throughput: 22.43 tok/s | Accepted: 5.74 | Speedup vs Baseline: 12.94x | Speedup vs TriForce: 2.87x
+
+[Baseline][p=32768] Latency: 195.4976 ± 0.0000 s | Throughput: 1.31 tok/s
+[VanillaSpecDec][p=32768] Latency: 162.2154 ± 0.0000 s | Throughput: 1.58 tok/s | Accepted: 0.25 | Speedup vs Baseline: 1.21x
+[TriForce][p=32768] Latency: 49.9027 ± 0.0000 s | Throughput: 5.13 tok/s | Accepted: 5.13 | Speedup vs Baseline: 3.92x
+[MSpecKV][p=32768] Latency: 13.5330 ± 0.0000 s | Throughput: 18.92 tok/s | Accepted: 5.22 | Speedup vs Baseline: 14.45x | Speedup vs TriForce: 3.69x
+
+Saved CSV sweep summary to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_b4096_20251215_025432.csv
+Saved JSON sweep results to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_b4096_20251215_025432.json
+
+================================================================================
+SPEEDUP SUMMARY (latency-based)
+================================================================================
+
+ prefill | vanilla_vs_base | triforce_vs_base | kvquant_vs_base | kvquant_vs_triforce
+--------------------------------------------------------------------------------------
+    8192 |           1.17x |           3.25x |           4.75x |              1.46x
+   16384 |           1.06x |           3.76x |           8.01x |              2.13x
+   24576 |           1.23x |           4.50x |          12.94x |              2.87x
+   32768 |           1.21x |           3.92x |          14.45x |              3.69x
+```
+
+```shell
+[Baseline][p=8192] Latency: 54.3141 ± 0.0000 s | Throughput: 4.71 tok/s
+[VanillaSpecDec][p=8192] Latency: 46.1696 ± 0.0000 s | Throughput: 5.54 tok/s | Accepted: 0.35 | Speedup vs Baseline: 1.18x
+[TriForce][p=8192] Latency: 17.8681 ± 0.0000 s | Throughput: 14.33 tok/s | Accepted: 6.74 | Speedup vs Baseline: 3.04x
+[MSpecKV][p=8192] Latency: 10.9258 ± 0.0000 s | Throughput: 23.43 tok/s | Accepted: 6.80 | Speedup vs Baseline: 4.97x | Speedup vs TriForce: 1.64x
+
+[Baseline][p=16384] Latency: 98.5524 ± 0.0000 s | Throughput: 2.60 tok/s
+[VanillaSpecDec][p=16384] Latency: 93.0205 ± 0.0000 s | Throughput: 2.75 tok/s | Accepted: 0.15 | Speedup vs Baseline: 1.06x
+[TriForce][p=16384] Latency: 25.9201 ± 0.0000 s | Throughput: 9.88 tok/s | Accepted: 6.54 | Speedup vs Baseline: 3.80x
+[MSpecKV][p=16384] Latency: 12.5727 ± 0.0000 s | Throughput: 20.36 tok/s | Accepted: 5.25 | Speedup vs Baseline: 7.84x | Speedup vs TriForce: 2.06x
+
+[Baseline][p=24576] Latency: 147.0349 ± 0.0000 s | Throughput: 1.74 tok/s
+[VanillaSpecDec][p=24576] Latency: 119.3545 ± 0.0000 s | Throughput: 2.14 tok/s | Accepted: 0.30 | Speedup vs Baseline: 1.23x
+[TriForce][p=24576] Latency: 43.3067 ± 0.0000 s | Throughput: 5.91 tok/s | Accepted: 4.50 | Speedup vs Baseline: 3.40x
+[MSpecKV][p=24576] Latency: 11.0630 ± 0.0000 s | Throughput: 23.14 tok/s | Accepted: 5.62 | Speedup vs Baseline: 13.29x | Speedup vs TriForce: 3.91x
+
+[Baseline][p=32768] Latency: 196.0703 ± 0.0000 s | Throughput: 1.31 tok/s
+[VanillaSpecDec][p=32768] Latency: 162.8094 ± 0.0000 s | Throughput: 1.57 tok/s | Accepted: 0.25 | Speedup vs Baseline: 1.20x
+[TriForce][p=32768] Latency: 54.1659 ± 0.0000 s | Throughput: 4.73 tok/s | Accepted: 4.17 | Speedup vs Baseline: 3.62x
+[MSpecKV][p=32768] Latency: 12.9363 ± 0.0000 s | Throughput: 19.79 tok/s | Accepted: 5.09 | Speedup vs Baseline: 15.16x | Speedup vs TriForce: 4.19x
+
+Saved CSV sweep summary to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_b4096_20251215_030351.csv
+Saved JSON sweep results to: results/A1/cxt_len_ablation_llama-7B-128K_p8192_g8_b4096_20251215_030351.json
+
+================================================================================
+SPEEDUP SUMMARY (latency-based)
+================================================================================
+
+ prefill | vanilla_vs_base | triforce_vs_base | kvquant_vs_base | kvquant_vs_triforce
+--------------------------------------------------------------------------------------
+    8192 |           1.18x |           3.04x |           4.97x |              1.64x
+   16384 |           1.06x |           3.80x |           7.84x |              2.06x
+   24576 |           1.23x |           3.40x |          13.29x |              3.91x
+   32768 |           1.20x |           3.62x |          15.16x |              4.19x
+
+```
+
+```shell
+[Baseline][p=8192] Latency: 54.0956 ± 0.0000 s | Throughput: 4.73 tok/s
+[VanillaSpecDec][p=8192] Latency: 45.8043 ± 0.0000 s | Throughput: 5.59 tok/s | Accepted: 0.39 | Speedup vs Baseline: 1.18x
+[TriForce][p=8192] Latency: 18.0671 ± 0.0000 s | Throughput: 14.17 tok/s | Accepted: 7.01 | Speedup vs Baseline: 2.99x
+[MSpecKV][p=8192] Latency: 11.2688 ± 0.0000 s | Throughput: 22.72 tok/s | Accepted: 6.93 | Speedup vs Baseline: 4.80x | Speedup vs TriForce: 1.60x
+```
+
+**Technical summary (A1)**:
+
+A primary bottleneck in long-context serving is **KV-cache traffic** (offload/transfer and memory bandwidth), which grows with prefill length and can dominate compute. In A1, we test whether **MSpecKV**—TriForce augmented with **KV-cache quantization** and a small set of **resident KV layers on GPU**—reduces this bottleneck and therefore scales better with context length. We sweep **prefill length** from **8K to 32K** while holding decode length fixed (**256 tokens**) with fixed speculation depth (**\(\gamma=8\)**), and compare **naive autoregressive decoding (baseline)**, **Vanilla SpecDec** (speculation without retrieval), **TriForce** (speculation + retrieval cache), and **MSpecKV**; each point reports **mean ± std over 3 seeds** for throughput (tok/s), end-to-end latency (s), and accepted tokens.
+
+The results show a clear context-scaling advantage for MSpecKV. Baseline throughput drops from **4.72 ± 0.01 tok/s (8K)** to **1.31 ± 0.00 tok/s (32K)**, and Vanilla SpecDec yields only a modest improvement (**~1.10–1.21×** vs baseline). TriForce provides a stable multi‑x improvement (**3.71–3.83×** vs baseline), while MSpecKV maintains high throughput (**22.86 ± 0.51 → 18.50 ± 1.54 tok/s**) and increases speedup vs baseline from **4.84× (8K)** to **14.14× (32K)**; latency exhibits the same ratios at fixed decode length. This widening gap with longer contexts is consistent with KV movement/memory bandwidth being the limiting factor, and with quantization + residency directly reducing KV pressure; accepted-token statistics remain comparable between TriForce and MSpecKV (e.g., at **32K**, **4.56 ± 0.51** vs **4.87 ± 0.50**), suggesting the gains are not explained by a degradation in speculative acceptance.
+
+**Wrap-up: TriForce (w/o quantization) vs MSpecKV (w/ quantization).** In this report, we treat **TriForce** as our method **without KV-cache quantization**, and **MSpecKV** as the same approach **with quantization enabled** (plus the resident-KV configuration used throughout A1). Across the prefill sweep, enabling quantization yields a consistent and growing advantage: throughput improves from **14.61 ± 0.63 → 22.86 ± 0.51 tok/s** at **8K** and from **4.86 ± 0.24 → 18.50 ± 1.54 tok/s** at **32K**, corresponding to roughly **1.56×** and **3.81×** gains over TriForce, respectively (equivalently, the same factors as latency reductions at fixed decode length). Importantly, this speedup does not coincide with an acceptance collapse—accepted tokens remain in the same range for TriForce vs MSpecKV (e.g., **4.56 ± 0.51** vs **4.87 ± 0.50** at **32K**)—which supports the interpretation that quantization primarily reduces KV traffic and bandwidth pressure rather than changing the speculative decoding dynamics.
 
 
 ### A2. Separate “quantization-only” vs “quant + resident KV”
